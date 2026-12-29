@@ -20,6 +20,9 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw "Invalid version: $Version" }
+# NSIS 的 -DCONFIG_NSH 相对路径按 .nsi 所在目录解析；此处统一转绝对路径，避免相对 OutputDir 找不到 nsh。
+$OutputDir = [IO.Path]::GetFullPath($OutputDir)
+$PayloadDir = [IO.Path]::GetFullPath($PayloadDir)
 if ($ToolId -notmatch '^[A-Za-z0-9_.-]+$' -or $AssetPrefix -notmatch '^[A-Za-z0-9_.-]+$') { throw "Invalid tool id or asset prefix" }
 if ($Executable -match '[/\\]' -or [IO.Path]::IsPathRooted($Executable)) { throw "Executable must be a file name at payload root: $Executable" }
 
