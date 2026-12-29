@@ -15,7 +15,8 @@ param(
     [switch]$RequireAdmin,
     [switch]$NoShortcuts,
     [string]$ReleaseTag = '',
-    [bool]$LaunchOnStart = $true
+    [bool]$LaunchOnStart = $true,
+    [string]$AliasExecutable = ''
 )
 $ErrorActionPreference = 'Stop'
 if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw "Invalid version: $Version" }
@@ -47,6 +48,9 @@ if (-not (Test-Path -LiteralPath $launcherExe)) { throw "Launcher missing: $laun
 
 Copy-Item -Recurse -Force (Join-Path $PayloadDir '*') $payload
 Copy-Item -LiteralPath $launcherExe -Destination (Join-Path $payload 'StarCodeDevUpdater.exe') -Force
+if ($AliasExecutable -and $AliasExecutable -ne 'StarCodeDevUpdater.exe') {
+    Copy-Item -LiteralPath $launcherExe -Destination (Join-Path $payload $AliasExecutable) -Force
+}
 
 # 本地安装目录内的更新器配置与远端 Release 清单（update.json）分离命名，杜绝混淆。
 $config = [ordered]@{
