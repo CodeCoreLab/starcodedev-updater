@@ -30,7 +30,7 @@ InstallDirRegKey HKCU "Software\StarCodeDev\${APP_ID}" "InstallDir"
 RequestExecutionLevel user
 ShowInstDetails show
 AutoCloseWindow true
-SetCompressor /SOLID lzma
+SetCompressor lzma
 VIProductVersion "${APP_VERSION}.0"
 VIAddVersionKey "ProductName" "${APP_NAME}"
 VIAddVersionKey "ProductVersion" "${APP_VERSION}"

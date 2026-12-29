@@ -15,7 +15,11 @@ public sealed class AppProcess : IDisposable
         this.cfg = cfg;
         this.installDir = Path.GetFullPath(installDir);
         job = CreateJobObject(IntPtr.Zero, null);
-        if (job == IntPtr.Zero) throw new SystemException("无法创建进程组。");
+        if (job == IntPtr.Zero)
+        {
+            Log.Write($"创建 Job Object 失败（Win32 {Marshal.GetLastWin32Error()}），降级为按安装目录进程名单收尾。");
+            return;
+        }
         var info = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION
         {
             BasicLimitInformation = new JOBOBJECT_BASIC_LIMIT_INFORMATION { LimitFlags = 0x2000 }
@@ -25,7 +29,8 @@ public sealed class AppProcess : IDisposable
         try
         {
             Marshal.StructureToPtr(info, ptr, false);
-            if (!SetInformationJobObject(job, 9, ptr, (uint)size)) throw new SystemException("无法配置进程组。");
+            if (!SetInformationJobObject(job, 9, ptr, (uint)size))
+                Log.Write($"配置 Job Object 失败（Win32 {Marshal.GetLastWin32Error()}），降级为按安装目录进程名单收尾。");
         }
         finally { Marshal.FreeHGlobal(ptr); }
     }
@@ -42,7 +47,7 @@ public sealed class AppProcess : IDisposable
             WorkingDirectory = installDir,
             UseShellExecute = false
         }) ?? throw new InvalidOperationException("程序未能启动。");
-        if (!AssignProcessToJobObject(job, child.Handle))
+        if (job != IntPtr.Zero && !AssignProcessToJobObject(job, child.Handle))
             Log.Write($"进程组登记失败（Win32 {Marshal.GetLastWin32Error()}），退出时将按安装目录内路径收尾。");
     }
 
@@ -85,7 +90,7 @@ public sealed class AppProcess : IDisposable
             }
             finally { process.Dispose(); }
         }
-        try { TerminateJobObject(job, 0); } catch { }
+        try { if (job != IntPtr.Zero) TerminateJobObject(job, 0); } catch { }
         try { child?.WaitForExit(5000); } catch { }
     }
 
@@ -105,9 +110,15 @@ public sealed class AppProcess : IDisposable
     [StructLayout(LayoutKind.Sequential)]
     private struct JOBOBJECT_BASIC_LIMIT_INFORMATION
     {
-        public long PerProcessUserTimeLimit, PerJobUserTimeLimit;
-        public uint LimitFlags, MinimumWorkingSetSize, MaximumWorkingSetSize, ActiveProcessLimit;
-        public IntPtr Affinity, PriorityClass, SchedulingClass;
+        public long PerProcessUserTimeLimit;
+        public long PerJobUserTimeLimit;
+        public uint LimitFlags;
+        public UIntPtr MinimumWorkingSetSize;
+        public UIntPtr MaximumWorkingSetSize;
+        public uint ActiveProcessLimit;
+        public UIntPtr Affinity;
+        public uint PriorityClass;
+        public uint SchedulingClass;
     }
     [StructLayout(LayoutKind.Sequential)]
     private struct IO_COUNTERS { public ulong ReadOperationCount, WriteOperationCount, OtherOperationCount, ReadTransferCount, WriteTransferCount, OtherTransferCount; }
