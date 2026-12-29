@@ -23,7 +23,7 @@ public static class Notify
 {
     public static void Toast(string appId, string title, string message)
     {
-        // Native WinRT toast; fallback to a non-modal tray tooltip handled by Program.
+        // 后台触发系统 Toast，绝不阻塞 UI 线程；失败时调用方仍有托盘气泡提示。
         try
         {
             var ps = "$ErrorActionPreference='Stop';[Windows.UI.Notifications.ToastNotificationManager,Windows.UI.Notifications,ContentType=WindowsRuntime]|Out-Null;[Windows.Data.Xml.Dom.XmlDocument,Windows.Data.Xml.Dom,ContentType=WindowsRuntime]|Out-Null;$x=New-Object Windows.Data.Xml.Dom.XmlDocument;$x.LoadXml([Environment]::GetEnvironmentVariable('STARCODEDEV_TOAST_XML'));$t=[Windows.UI.Notifications.ToastNotification]::new($x);[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier([Environment]::GetEnvironmentVariable('STARCODEDEV_TOAST_APP')).Show($t)";
@@ -35,9 +35,7 @@ public static class Notify
             };
             start.EnvironmentVariables["STARCODEDEV_TOAST_APP"] = appId;
             start.EnvironmentVariables["STARCODEDEV_TOAST_XML"] = $"<toast><visual><binding template=\"ToastGeneric\"><text>{Escape(title)}</text><text>{Escape(message)}</text></binding></visual></toast>";
-            using var proc = Process.Start(start) ?? throw new InvalidOperationException("通知进程未启动。");
-            if (!proc.WaitForExit(5000)) proc.Kill();
-            if (proc.ExitCode != 0) throw new InvalidOperationException("系统通知返回失败。");
+            Process.Start(start)?.Dispose();
         }
         catch (Exception e) { Log.Write($"系统通知失败：{e.Message}"); }
     }

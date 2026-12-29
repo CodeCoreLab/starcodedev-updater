@@ -1,10 +1,12 @@
 using System.Diagnostics;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 
 namespace StarCodeDev;
 
 internal static class Program
 {
+    private const string ConfigFileName = "update-config.json";
     private static NotifyIcon? tray;
     private static string installDir = "";
     private static ToolConfig cfg = new();
@@ -16,18 +18,18 @@ internal static class Program
     private static int Main(string[] args)
     {
         ApplicationConfiguration.Initialize();
-        if (args.Length == 3 && args[0] == "--apply")
-            return ApplyUpdate(args[1], args[2]);
+        if (args.Length == 4 && args[0] == "--apply" && int.TryParse(args[3], out var parentPid))
+            return ApplyUpdate(args[1], args[2], parentPid);
         try
         {
-            installDir = AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar);
-            cfg = JsonSerializer.Deserialize<ToolConfig>(File.ReadAllText(Path.Combine(installDir, "update.json")))
+            installDir = Path.GetFullPath(AppContext.BaseDirectory);
+            cfg = JsonSerializer.Deserialize<ToolConfig>(File.ReadAllText(Path.Combine(installDir, ConfigFileName)))
                 ?? throw new InvalidDataException("更新配置为空。");
             ValidateConfig(cfg);
             Log.Init(cfg.ToolId);
             using var single = new Mutex(true, "Local\\StarCodeDev." + cfg.ToolId, out var created);
             if (!created) return 0;
-            Log.Write($"启动 {cfg.ToolName} {cfg.Version}");
+            Log.Write($"启动 {cfg.ToolName} v{cfg.Version}（目录 {installDir}）");
             app = new AppProcess(cfg, installDir);
             app.Start();
             tray = new NotifyIcon
@@ -43,16 +45,25 @@ internal static class Program
             tray.ContextMenuStrip.Items.Add(new ToolStripSeparator());
             tray.ContextMenuStrip.Items.Add("退出工具", null, (_, _) => { app.Close(); tray.Visible = false; Application.Exit(); });
             tray.DoubleClick += (_, _) => { try { app.Start(); } catch (Exception e) { ShowError(e); } };
-            var timer = new System.Windows.Forms.Timer { Interval = Math.Max(5, cfg.UpdateSeconds) * 1000 };
+            var intervalSeconds = cfg.UpdateSeconds;
+            var overrideSeconds = Environment.GetEnvironmentVariable("STARCODEDEV_UPDATE_SECONDS");
+            if (int.TryParse(overrideSeconds, out var customSeconds) && customSeconds >= 2)
+                intervalSeconds = customSeconds;
+            else
+                intervalSeconds = Math.Max(60, intervalSeconds);
+            var timer = new System.Windows.Forms.Timer { Interval = intervalSeconds * 1000 };
             timer.Tick += async (_, _) => await CheckAndUpdate();
             timer.Start();
+            // 启动即检查更新（在消息循环启动前发起异步调用，续体回到 WinForms UI 上下文）。
+            _ = CheckAndUpdate();
             Application.Run();
             return 0;
         }
         catch (Exception e)
         {
             try { Log.Write("启动失败：" + e); } catch { }
-            MessageBox.Show(e.Message, "工具启动失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            if (Environment.GetEnvironmentVariable("STARCODEDEV_NO_UI") != "1")
+                MessageBox.Show(e.Message, "工具启动失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
             return 1;
         }
         finally { tray?.Dispose(); app?.Dispose(); }
@@ -60,11 +71,13 @@ internal static class Program
 
     private static void ValidateConfig(ToolConfig c)
     {
-        if (string.IsNullOrWhiteSpace(c.ToolId) || string.IsNullOrWhiteSpace(c.ToolName) ||
+        if (string.IsNullOrWhiteSpace(c.ToolId) || !Regex.IsMatch(c.ToolId, @"^[A-Za-z0-9_.-]+$") ||
+            string.IsNullOrWhiteSpace(c.ToolName) ||
             string.IsNullOrWhiteSpace(c.Executable) || Path.IsPathRooted(c.Executable) ||
             c.Executable.Contains("..") || c.Executable.Contains('/') || c.Executable.Contains('\\') ||
             string.IsNullOrWhiteSpace(c.Repository) || c.Repository.Split('/').Length != 2 ||
-            string.IsNullOrWhiteSpace(c.Version) || string.IsNullOrWhiteSpace(c.AssetPrefix))
+            string.IsNullOrWhiteSpace(c.Version) || !Regex.IsMatch(c.Version, @"^\d+\.\d+\.\d+$") ||
+            string.IsNullOrWhiteSpace(c.AssetPrefix) || !Regex.IsMatch(c.AssetPrefix, @"^[A-Za-z0-9_.-]+$"))
             throw new InvalidDataException("更新配置不完整或程序路径不合法。");
         if (Convert.FromBase64String(c.PublicKey).Length != 32)
             throw new InvalidDataException("更新公钥不合法。");
@@ -79,23 +92,29 @@ internal static class Program
         {
             updating = true;
             var client = new UpdateChecker();
-            using var cts = new CancellationTokenSource(TimeSpan.FromMinutes(5));
+            using var cts = new CancellationTokenSource(TimeSpan.FromMinutes(10));
             var manifest = await client.LatestAsync(cfg, cts.Token);
             if (manifest == null)
             {
-                Log.Write("已是最新版本。");
+                Log.Write("当前无可用新版本。");
                 return;
             }
-            var dest = Path.Combine(Path.GetTempPath(), "StarCodeDev", cfg.ToolId, Guid.NewGuid().ToString("N"), manifest.Asset);
-            Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
+            Log.Write($"发现新版本 v{manifest.Version}，开始静默下载。");
+            var dir = Path.Combine(Path.GetTempPath(), "StarCodeDev", cfg.ToolId, Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dir);
+            var dest = Path.Combine(dir, manifest.Asset);
             await client.DownloadAsync(manifest, dest, cts.Token);
-            Log.Write($"已下载并验证 {manifest.Version}，提示后自动安装。");
+            Log.Write($"已下载并通过签名与哈希验证 v{manifest.Version}，提示后自动安装。");
             Notify.Toast(cfg.ToolName, $"{cfg.ToolName} 将更新到 v{manifest.Version}", "更新包已下载并验证。即将关闭工具、安装并自动重新启动，无需确认。");
-            if (tray != null) tray.ShowBalloonTip(8000, "更新已就绪", $"v{manifest.Version} 即将自动安装并重启。", ToolTipIcon.Info);
-            await Task.Delay(TimeSpan.FromSeconds(5), cts.Token);
+            try { tray?.ShowBalloonTip(5000, "更新已就绪", $"v{manifest.Version} 即将自动安装并重启。", ToolTipIcon.Info); } catch { }
+            await Task.Delay(TimeSpan.FromSeconds(3), cts.Token);
             ApplyVerified(dest);
         }
-        catch (Exception e) when (e is not OperationCanceledException)
+        catch (OperationCanceledException)
+        {
+            Log.Write("检查或下载更新超时，已取消本次更新。");
+        }
+        catch (Exception e)
         {
             Log.Write("检查或下载更新失败：" + e.Message);
         }
@@ -106,70 +125,123 @@ internal static class Program
     {
         try
         {
+            var parentPid = Environment.ProcessId;
             app?.Close();
             var helper = Path.Combine(Path.GetDirectoryName(installer)!, "StarCodeDevUpdater.exe");
-            File.Copy(Process.GetCurrentProcess().MainModule?.FileName ?? Application.ExecutablePath, helper);
-            Process.Start(new ProcessStartInfo { FileName = helper, Arguments = $"--apply {AppProcess.Quote(installer)} {AppProcess.Quote(installDir)}", WorkingDirectory = Path.GetDirectoryName(helper), UseShellExecute = false, CreateNoWindow = true });
-            tray!.Visible = false;
+            File.Copy(Environment.ProcessPath ?? Application.ExecutablePath, helper, true);
+            var psi = new ProcessStartInfo
+            {
+                FileName = helper,
+                WorkingDirectory = Path.GetDirectoryName(helper),
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+            psi.ArgumentList.Add("--apply");
+            psi.ArgumentList.Add(installer);
+            psi.ArgumentList.Add(installDir);
+            psi.ArgumentList.Add(parentPid.ToString());
+            Process.Start(psi);
+            if (tray != null) tray.Visible = false;
             Application.Exit();
         }
         catch (Exception e)
         {
-            Log.Write("启动安装失败：" + e);
+            Log.Write("启动安装阶段失败：" + e);
             try { app?.Start(); } catch { }
             ShowError(e);
         }
     }
 
-    private static int ApplyUpdate(string installer, string target)
+    private static int ApplyUpdate(string installer, string target, int parentPid)
     {
+        target = Path.GetFullPath(target);
+        // 安装前先从本地配置恢复日志归属（即使 target 被自定义路径安装，也写回同一 tool_id 日志）。
+        string toolId = Path.GetFileName(target);
         try
         {
-            Log.Init(Path.GetFileName(target));
-            WaitForFile(Path.Combine(target, "StarCodeDevUpdater.exe"));
+            var oldCfg = JsonSerializer.Deserialize<ToolConfig>(File.ReadAllText(Path.Combine(target, ConfigFileName)));
+            if (oldCfg != null && !string.IsNullOrWhiteSpace(oldCfg.ToolId)) toolId = oldCfg.ToolId;
+        }
+        catch { }
+        Log.Init(toolId);
+        try
+        {
+            try
+            {
+                using var parent = Process.GetProcessById(parentPid);
+                if (!parent.HasExited && !parent.WaitForExit(60000))
+                    throw new TimeoutException("等待旧更新器进程退出超时。");
+            }
+            catch (ArgumentException) { /* 父进程已退出 */ }
+            WaitForFileUnlocked(Path.Combine(target, "StarCodeDevUpdater.exe"));
+            Log.Write($"开始静默安装：{installer}");
             var psi = new ProcessStartInfo
             {
                 FileName = installer,
-                Arguments = "/S /D=" + target,
-                UseShellExecute = true,
-                Verb = "open",
-                WindowStyle = ProcessWindowStyle.Hidden
+                WorkingDirectory = target,
+                UseShellExecute = false,
+                CreateNoWindow = true
             };
+            psi.ArgumentList.Add("/S");
+            psi.ArgumentList.Add("/D=" + target); // NSIS 要求 /D 为最后一项且不加引号
             using var p = Process.Start(psi) ?? throw new InvalidOperationException("安装程序未启动。");
             if (!p.WaitForExit(30 * 60 * 1000))
             {
-                p.Kill(true);
+                try { p.Kill(true); } catch { }
                 throw new TimeoutException("安装程序超过 30 分钟未结束。");
             }
             if (p.ExitCode != 0) throw new InvalidOperationException($"安装失败，退出码 {p.ExitCode}。");
-            Process.Start(new ProcessStartInfo { FileName = Path.Combine(target, "StarCodeDevUpdater.exe"), WorkingDirectory = target, UseShellExecute = true });
+            Log.Write("安装完成，启动新版本。");
+            StartLauncher(target);
             return 0;
         }
         catch (Exception e)
         {
-            Log.Write("安装失败：" + e);
-            try { Process.Start(new ProcessStartInfo { FileName = Path.Combine(target, "StarCodeDevUpdater.exe"), WorkingDirectory = target, UseShellExecute = true }); } catch { }
-            MessageBox.Show(e.Message + "\n已尝试重启原版本。详情见更新日志。", "更新失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            Log.Write("安装失败，尝试恢复原版本：" + e);
+            try { StartLauncher(target); } catch (Exception restartErr) { Log.Write("恢复原版本失败：" + restartErr.Message); }
+            Notify.Toast(toolId, "更新失败", e.Message + "（已尝试重启原版本，详情见更新日志）");
             return 1;
         }
     }
 
-    private static void WaitForFile(string path)
+    private static void StartLauncher(string target)
+    {
+        Process.Start(new ProcessStartInfo
+        {
+            FileName = Path.Combine(target, "StarCodeDevUpdater.exe"),
+            WorkingDirectory = target,
+            UseShellExecute = false
+        });
+    }
+
+    private static void WaitForFileUnlocked(string path)
     {
         var deadline = DateTime.UtcNow.AddSeconds(30);
         while (DateTime.UtcNow < deadline)
         {
-            try { using var f = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read); return; }
-            catch (IOException) { Thread.Sleep(100); }
-            catch (UnauthorizedAccessException) { Thread.Sleep(100); }
+            try
+            {
+                using var f = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+                return;
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                Thread.Sleep(150);
+            }
         }
+        throw new IOException("旧更新器文件仍被占用，无法安全覆盖。");
     }
 
     private static void OpenLog()
     {
         var log = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "StarCodeDev", cfg.ToolId, "updater.log");
-        System.Diagnostics.Process.Start(new ProcessStartInfo("explorer.exe", "/select,\"" + log + "\"") { UseShellExecute = true });
+        Process.Start(new ProcessStartInfo("explorer.exe", "/select,\"" + log + "\"") { UseShellExecute = true });
     }
 
-    private static void ShowError(Exception e) => MessageBox.Show(e.Message, cfg.ToolName, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+    private static void ShowError(Exception e)
+    {
+        Log.Write("错误：" + e.Message);
+        if (Environment.GetEnvironmentVariable("STARCODEDEV_NO_UI") != "1")
+            MessageBox.Show(e.Message, cfg.ToolName, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+    }
 }

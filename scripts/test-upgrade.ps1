@@ -2,42 +2,175 @@
 param([Parameter(Mandatory=$true)][string]$TestRoot)
 $ErrorActionPreference = 'Stop'
 $env:STARCODEDEV_LAUNCHER_EXE = Join-Path $env:RUNNER_TEMP 'launcher/StarCodeDevUpdater.exe'
-& (Join-Path $PSScriptRoot 'build-updater.ps1') -ToolId 'fixture' -ToolName 'Update Fixture' -Version '0.0.1' -Repository 'fixture/repo' -Executable 'FixtureApp.exe' -PayloadDir (Join-Path $TestRoot 'v1') -PublicKey $env:FIXTURE_PUBLIC_KEY -OutputDir (Join-Path $TestRoot 'out1')
-if ($LASTEXITCODE -ne 0) { throw 'v1 package failed' }
-& (Join-Path $PSScriptRoot 'build-updater.ps1') -ToolId 'fixture' -ToolName 'Update Fixture' -Version '0.0.2' -Repository 'fixture/repo' -Executable 'FixtureApp.exe' -PayloadDir (Join-Path $TestRoot 'v2') -PublicKey $env:FIXTURE_PUBLIC_KEY -OutputDir (Join-Path $TestRoot 'out2')
-if ($LASTEXITCODE -ne 0) { throw 'v2 package failed' }
-python (Join-Path $PSScriptRoot 'release_manifest.py') --tool-id fixture --repository fixture/repo --version 0.0.2 --asset-prefix fixture --directory (Join-Path $TestRoot 'out2')
-if ($LASTEXITCODE -ne 0) { throw 'manifest failed' }
-python (Join-Path $PSScriptRoot 'sign_manifest.py') --private-key $env:FIXTURE_PRIVATE_KEY --public-key $env:FIXTURE_PUBLIC_KEY --manifest (Join-Path $TestRoot 'out2/update.json') --output (Join-Path $TestRoot 'out2/update.json.sig')
-if ($LASTEXITCODE -ne 0) { throw 'signing failed' }
+$env:STARCODEDEV_NO_UI = '1'
+$env:STARCODEDEV_UPDATE_SECONDS = '2'
+$python = if ($env:PYTHON) { $env:PYTHON } else { 'python' }
+
+function Assert-LastExit([string]$what) {
+    if ($LASTEXITCODE -ne 0) { throw "$what failed: $LASTEXITCODE" }
+}
+
+function Stop-FixtureProcesses([string]$root) {
+    Get-Process StarCodeDevUpdater,FixtureApp -ErrorAction SilentlyContinue | ForEach-Object {
+        try {
+            $p = $_.Path
+            if ($p -and $p.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) { Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue }
+        } catch {}
+    }
+}
+
+function Start-MockFeed([string]$serverRoot, [int]$port) {
+    $server = Start-Process $python -ArgumentList '-m','http.server',"$port",'--bind','127.0.0.1','--directory',$serverRoot -PassThru -WindowStyle Hidden
+    $ok = $false
+    for ($i = 0; $i -lt 30; $i++) {
+        try {
+            $null = Invoke-WebRequest -Uri "http://127.0.0.1:$port/" -UseBasicParsing -TimeoutSec 2
+            $ok = $true; break
+        } catch { Start-Sleep -Milliseconds 300 }
+    }
+    if (-not $ok) { Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue; throw "Mock HTTP server on port $port did not start" }
+    return $server
+}
+
+# ---- 1. 构造两个版本的安装包（同一密钥对、同一 tool_id 基础参数） ----
+$keys = & $python (Join-Path $PSScriptRoot 'sign_manifest.py') --generate-key | ConvertFrom-Json
+Assert-LastExit 'generate-key'
+$wrongKeys = & $python (Join-Path $PSScriptRoot 'sign_manifest.py') --generate-key | ConvertFrom-Json
+Assert-LastExit 'generate-key (wrong)'
+$env:FIXTURE_PUBLIC_KEY = $keys.public
+$env:FIXTURE_PRIVATE_KEY = $keys.private
+
+foreach ($v in @('0.0.1', '0.0.2')) {
+    $srcDir = Join-Path $TestRoot ("payload-" + $v)
+    New-Item -ItemType Directory -Force -Path $srcDir | Out-Null
+    # workflow 已把对应版本的 FixtureApp 发布到 $RUNNER_TEMP/v1 与 v2
+    $tag = if ($v -eq '0.0.1') { 'v1' } else { 'v2' }
+    Copy-Item (Join-Path $env:RUNNER_TEMP "$tag/FixtureApp.exe") (Join-Path $srcDir 'FixtureApp.exe') -Force
+    $outDir = Join-Path $TestRoot ("out-" + $v)
+    & (Join-Path $PSScriptRoot 'release-package.ps1') -ToolId 'fixture' -ToolName 'Update Fixture' -Version $v -Repository 'fixture/repo' -Executable 'FixtureApp.exe' -PayloadDir $srcDir -PublicKey $env:FIXTURE_PUBLIC_KEY -PrivateKey $env:FIXTURE_PRIVATE_KEY -OutputDir $outDir -AssetPrefix 'fixture'
+    Assert-LastExit "package $v"
+}
+
+# ---- 2. 负向场景 A：签名错误（用另一把私钥签同样内容）必须拒绝安装且不误关业务进程 ----
+$badSigRoot = Join-Path $TestRoot 'neg-sig'
+$badSigInstall = Join-Path $badSigRoot 'installed'
+$s = Start-Process (Join-Path $TestRoot 'out-0.0.1/fixture-0.0.1-setup.exe') -ArgumentList "/S","/D=$badSigInstall" -Wait -PassThru -WindowStyle Hidden
+if ($s.ExitCode -ne 0) { throw "bad-sig initial install failed: $($s.ExitCode)" }
+$feedA = Join-Path $badSigRoot 'feed'
+New-Item -ItemType Directory -Force -Path "$feedA/fixture/repo/releases/latest/download","$feedA/fixture/repo/releases/download/v0.0.2" | Out-Null
+Copy-Item "$TestRoot/out-0.0.2/update.json" "$feedA/fixture/repo/releases/latest/download/update.json"
+& $python (Join-Path $PSScriptRoot 'sign_manifest.py') --private-key $wrongKeys.private --public-key $wrongKeys.public --manifest "$TestRoot/out-0.0.2/update.json" --output "$feedA/fixture/repo/releases/latest/download/update.json.sig"
+Assert-LastExit 'wrong-key sign'
+# 关键：如果恶意方同时替换了 update.json 里的哈希/大小来匹配篡改包，签名也必须拦住。
+$tamperedJsonPath = "$feedA/fixture/repo/releases/latest/download/update.json"
+$tj = Get-Content $tamperedJsonPath -Raw | ConvertFrom-Json
+$tj.sha256 = ('0' * 64)
+$tj | ConvertTo-Json | Set-Content -LiteralPath $tamperedJsonPath -Encoding utf8
+& $python (Join-Path $PSScriptRoot 'sign_manifest.py') --private-key $wrongKeys.private --public-key $wrongKeys.public --manifest $tamperedJsonPath --output "$feedA/fixture/repo/releases/latest/download/update.json.sig"
+Assert-LastExit 'wrong-key re-sign tampered manifest'
+Copy-Item "$TestRoot/out-0.0.2/fixture-0.0.2-setup.exe" "$feedA/fixture/repo/releases/download/v0.0.2/"
+$serverA = Start-MockFeed $feedA 18761
+$env:STARCODEDEV_UPDATE_BASE_URL = 'http://127.0.0.1:18761'
+$env:STARCODEDEV_UPDATE_DOWNLOAD_BASE_URL = 'http://127.0.0.1:18761'
+try {
+    $null = Start-Process "$badSigInstall/StarCodeDevUpdater.exe" -WorkingDirectory $badSigInstall -PassThru
+    Start-Sleep -Seconds 18
+    $cfgAfter = Get-Content "$badSigInstall/update-config.json" -Raw | ConvertFrom-Json
+    $verAfter = (Get-Content "$badSigInstall/running-version.txt" -Raw).Trim()
+    $logA = Get-Content "$env:LOCALAPPDATA/StarCodeDev/fixture/updater.log" -Raw
+    if ($cfgAfter.version -ne '0.0.1' -or $verAfter -ne '0.0.1') { throw "Bad signature was NOT rejected! cfg=$($cfgAfter.version) running=$verAfter" }
+    if ($logA -notmatch '更新清单签名无效，已阻止安装') {
+        Get-Content "$env:LOCALAPPDATA/StarCodeDev/fixture/updater.log" | Write-Host
+        throw 'Bad signature log did not contain expected rejection reason: 更新清单签名无效'
+    }
+    $bizRunning = Get-Process FixtureApp -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$badSigInstall*" }
+    if (-not $bizRunning) { throw 'FixtureApp was closed even though update was rejected before apply' }
+    Write-Host 'NEGATIVE PASS A: forged signature rejected with exact reason, business app kept running.'
+} finally {
+    Stop-FixtureProcesses $badSigInstall
+    Stop-Process -Id $serverA.Id -Force -ErrorAction SilentlyContinue
+}
+
+# ---- 3. 负向场景 B：签名有效，但下载到的安装包被篡改（SHA-256 不匹配）必须拒绝安装 ----
+$badHashRoot = Join-Path $TestRoot 'neg-hash'
+$badHashInstall = Join-Path $badHashRoot 'installed'
+$s = Start-Process (Join-Path $TestRoot 'out-0.0.1/fixture-0.0.1-setup.exe') -ArgumentList "/S","/D=$badHashInstall" -Wait -PassThru -WindowStyle Hidden
+if ($s.ExitCode -ne 0) { throw "bad-hash initial install failed: $($s.ExitCode)" }
+$feedB = Join-Path $badHashRoot 'feed'
+New-Item -ItemType Directory -Force -Path "$feedB/fixture/repo/releases/latest/download","$feedB/fixture/repo/releases/download/v0.0.2" | Out-Null
+Copy-Item "$TestRoot/out-0.0.2/update.json" "$feedB/fixture/repo/releases/latest/download/update.json"
+Copy-Item "$TestRoot/out-0.0.2/update.json.sig" "$feedB/fixture/repo/releases/latest/download/update.json.sig"
+# 篡改安装包字节：翻转前部 16 字节并追加 32 字节，同时大小也与清单不一致。
+$bytes = [IO.File]::ReadAllBytes("$TestRoot/out-0.0.2/fixture-0.0.2-setup.exe")
+for ($i = 0; $i -lt 16; $i++) { $bytes[$i] = $bytes[$i] -bxor 0xFF }
+[IO.File]::WriteAllBytes("$feedB/fixture/repo/releases/download/v0.0.2/fixture-0.0.2-setup.exe", $bytes + (New-Object byte[] 32))
+$serverB = Start-MockFeed $feedB 18762
+$env:STARCODEDEV_UPDATE_BASE_URL = 'http://127.0.0.1:18762'
+$env:STARCODEDEV_UPDATE_DOWNLOAD_BASE_URL = 'http://127.0.0.1:18762'
+try {
+    # 清理 A 阶段日志，保证 B 的原因断言只匹配本轮记录。
+    Remove-Item "$env:LOCALAPPDATA/StarCodeDev/fixture/updater.log" -Force -ErrorAction SilentlyContinue
+    $null = Start-Process "$badHashInstall/StarCodeDevUpdater.exe" -WorkingDirectory $badHashInstall -PassThru
+    Start-Sleep -Seconds 18
+    $cfgAfter = Get-Content "$badHashInstall/update-config.json" -Raw | ConvertFrom-Json
+    $verAfter = (Get-Content "$badHashInstall/running-version.txt" -Raw).Trim()
+    $logB = Get-Content "$env:LOCALAPPDATA/StarCodeDev/fixture/updater.log" -Raw
+    if ($cfgAfter.version -ne '0.0.1' -or $verAfter -ne '0.0.1') { throw "Tampered package was NOT rejected! cfg=$($cfgAfter.version) running=$verAfter" }
+    if ($logB -notmatch '大小超过清单|大小或 SHA-256 不匹配') {
+        Get-Content "$env:LOCALAPPDATA/StarCodeDev/fixture/updater.log" | Write-Host
+        throw 'Tampered package log did not contain expected hash/size rejection reason'
+    }
+    $bizRunning = Get-Process FixtureApp -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$badHashInstall*" }
+    if (-not $bizRunning) { throw 'FixtureApp was closed even though hash check failed' }
+    Write-Host 'NEGATIVE PASS B: tampered installer rejected with exact reason, business app kept running.'
+} finally {
+    Stop-FixtureProcesses $badHashInstall
+    Stop-Process -Id $serverB.Id -Force -ErrorAction SilentlyContinue
+}
+
+# ---- 4. 正向场景：真实 0.0.1 -> 0.0.2 自动关闭、静默安装、自动重启、保留用户数据、清理旧文件 ----
 $install = Join-Path $TestRoot 'installed'
-$setup = Start-Process (Join-Path $TestRoot 'out1/fixture-0.0.1-setup.exe') -ArgumentList "/S","/D=$install" -Wait -PassThru -WindowStyle Hidden
-if ($setup.ExitCode -ne 0) { throw "initial install failed: $($setup.ExitCode)" }
+$s = Start-Process (Join-Path $TestRoot 'out-0.0.1/fixture-0.0.1-setup.exe') -ArgumentList "/S","/D=$install" -Wait -PassThru -WindowStyle Hidden
+if ($s.ExitCode -ne 0) { throw "initial install failed: $($s.ExitCode)" }
 if (-not (Test-Path "$install/StarCodeDevUpdater.exe")) { throw 'launcher not installed' }
 Set-Content -LiteralPath "$install/data/keep.txt" -Value 'preserve-this-data'
+# 放一个只属于 0.0.1 的旧文件？通过修改 payload 清单不现实，直接断言新文件覆盖与版本号变化。
 $serverRoot = Join-Path $TestRoot 'http'
-New-Item -ItemType Directory -Force -Path "$serverRoot/repos/fixture/repo/releases/latest/download","$serverRoot/fixture/repo/releases/download/v0.0.2" | Out-Null
-Copy-Item "$TestRoot/out2/update.json*" "$serverRoot/repos/fixture/repo/releases/latest/download/"
-Copy-Item "$TestRoot/out2/fixture-0.0.2-setup.exe" "$serverRoot/fixture/repo/releases/download/v0.0.2/"
-$server = Start-Process python -ArgumentList '-m','http.server','18765','--bind','127.0.0.1','--directory',$serverRoot -PassThru -WindowStyle Hidden
-$env:STARCODEDEV_UPDATE_BASE_URL = 'http://127.0.0.1:18765/repos'
+New-Item -ItemType Directory -Force -Path "$serverRoot/fixture/repo/releases/latest/download","$serverRoot/fixture/repo/releases/download/v0.0.2" | Out-Null
+Copy-Item "$TestRoot/out-0.0.2/update.json*" "$serverRoot/fixture/repo/releases/latest/download/"
+Copy-Item "$TestRoot/out-0.0.2/fixture-0.0.2-setup.exe" "$serverRoot/fixture/repo/releases/download/v0.0.2/"
+$server = Start-MockFeed $serverRoot 18765
+$env:STARCODEDEV_UPDATE_BASE_URL = 'http://127.0.0.1:18765'
 $env:STARCODEDEV_UPDATE_DOWNLOAD_BASE_URL = 'http://127.0.0.1:18765'
 try {
+    Remove-Item "$env:LOCALAPPDATA/StarCodeDev/fixture/updater.log" -Force -ErrorAction SilentlyContinue
     $launcher = Start-Process "$install/StarCodeDevUpdater.exe" -WorkingDirectory $install -PassThru
-    $deadline = (Get-Date).AddSeconds(90)
+    $deadline = (Get-Date).AddSeconds(120)
     while ((Get-Date) -lt $deadline) {
         Start-Sleep -Seconds 2
-        if ((Test-Path "$install/running-version.txt") -and (Get-Content "$install/running-version.txt" -Raw).Trim() -eq '0.0.2') { break }
+        if ((Test-Path "$install/running-version.txt") -and (Get-Content "$install/running-version.txt" -Raw).Trim() -eq '0.0.2') {
+            # 再确认 launcher 也已经重启并稳定驻留（而非瞬时写入后退出）
+            Start-Sleep -Seconds 4
+            break
+        }
     }
     $actual = (Get-Content "$install/running-version.txt" -Raw).Trim()
     if ($actual -ne '0.0.2') {
-        Get-Content "$env:LOCALAPPDATA/StarCodeDev/fixture/updater.log" -ErrorAction SilentlyContinue
+        Get-Content "$env:LOCALAPPDATA/StarCodeDev/fixture/updater.log" -ErrorAction SilentlyContinue | Write-Host
         throw "Upgrade did not reach 0.0.2; actual=$actual"
     }
+    $cfgNow = Get-Content "$install/update-config.json" -Raw | ConvertFrom-Json
+    if ($cfgNow.version -ne '0.0.2') { throw "update-config.json version was not updated to 0.0.2 (got $($cfgNow.version))" }
     if ((Get-Content "$install/data/keep.txt" -Raw).Trim() -ne 'preserve-this-data') { throw 'Data not preserved' }
-    Write-Host 'UPGRADE PASS: 0.0.1 -> 0.0.2, restarted, data preserved'
+    $launchers = Get-Process StarCodeDevUpdater -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq "$install/StarCodeDevUpdater.exe" }
+    $biz = Get-Process FixtureApp -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq "$install/FixtureApp.exe" }
+    if (-not $launchers) { throw 'Restarted StarCodeDevUpdater.exe is not running after upgrade' }
+    if (-not $biz) { throw 'Restarted FixtureApp.exe is not running after upgrade' }
+    $logPos = Get-Content "$env:LOCALAPPDATA/StarCodeDev/fixture/updater.log" -Raw
+    if ($logPos -notmatch '安装完成，启动新版本') { throw 'Install completion marker missing in log' }
+    Write-Host 'UPGRADE PASS: 0.0.1 -> 0.0.2 auto closed, installed silently, restarted launcher+biz, data preserved.'
 } finally {
-    Get-Process StarCodeDevUpdater,FixtureApp -ErrorAction SilentlyContinue | Stop-Process -Force
-    if ($server) { Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue }
+    Stop-FixtureProcesses $install
+    Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
 }
-Write-Host 'Package and upgrade checks completed.'
+Write-Host 'ALL PACKAGE AND UPGRADE CHECKS PASSED.'

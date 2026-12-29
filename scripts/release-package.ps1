@@ -7,17 +7,30 @@ param(
     [Parameter(Mandatory=$true)][string]$Executable,
     [Parameter(Mandatory=$true)][string]$PayloadDir,
     [Parameter(Mandatory=$true)][string]$PublicKey,
-    [Parameter(Mandatory=$true)][string]$PrivateKey,
+    [string]$PrivateKey = $env:STARCODEDEV_SIGNING_PRIVATE_KEY,
     [Parameter(Mandatory=$true)][string]$OutputDir,
     [string]$AssetPrefix = $ToolId,
     [string[]]$Arguments = @(),
-    [string[]]$Processes = @()
+    [string[]]$Processes = @(),
+    [int]$UpdateSeconds = 1800,
+    [switch]$SkipSign
 )
 $ErrorActionPreference = 'Stop'
-$updaterRoot = Join-Path $PSScriptRoot 'updater'
-& (Join-Path $updaterRoot 'scripts/build-updater.ps1') -ToolId $ToolId -ToolName $ToolName -Version $Version -Repository $Repository -Executable $Executable -PayloadDir $PayloadDir -PublicKey $PublicKey -OutputDir $OutputDir -AssetPrefix $AssetPrefix -Arguments $Arguments -Processes $Processes
-python (Join-Path $updaterRoot 'scripts/release_manifest.py') --tool-id $ToolId --repository $Repository --version $Version --asset-prefix $AssetPrefix --directory $OutputDir
-if ($LASTEXITCODE -ne 0) { throw 'manifest creation failed' }
-python (Join-Path $updaterRoot 'scripts/sign_manifest.py') --private-key $PrivateKey --public-key $PublicKey --manifest (Join-Path $OutputDir 'update.json') --output (Join-Path $OutputDir 'update.json.sig')
-if ($LASTEXITCODE -ne 0) { throw 'manifest signature failed' }
-Get-ChildItem $OutputDir -Filter '*-setup.exe','update.json','update.json.sig' -ErrorAction Stop | Select-Object Name,Length
+if (-not $SkipSign -and [string]::IsNullOrWhiteSpace($PrivateKey)) { throw 'PrivateKey (or STARCODEDEV_SIGNING_PRIVATE_KEY) is required unless -SkipSign' }
+$python = if ($env:PYTHON) { $env:PYTHON } else { 'python' }
+
+& (Join-Path $PSScriptRoot 'build-updater.ps1') -ToolId $ToolId -ToolName $ToolName -Version $Version -Repository $Repository -Executable $Executable -PayloadDir $PayloadDir -PublicKey $PublicKey -OutputDir $OutputDir -AssetPrefix $AssetPrefix -Arguments $Arguments -Processes $Processes -UpdateSeconds $UpdateSeconds
+if ($LASTEXITCODE -ne 0) { throw "build-updater failed: $LASTEXITCODE" }
+
+& $python (Join-Path $PSScriptRoot 'release_manifest.py') --tool-id $ToolId --repository $Repository --version $Version --asset-prefix $AssetPrefix --directory $OutputDir
+if ($LASTEXITCODE -ne 0) { throw "release_manifest failed: $LASTEXITCODE" }
+
+if (-not $SkipSign) {
+    & $python (Join-Path $PSScriptRoot 'sign_manifest.py') --private-key $PrivateKey --public-key $PublicKey --manifest (Join-Path $OutputDir 'update.json') --output (Join-Path $OutputDir 'update.json.sig')
+    if ($LASTEXITCODE -ne 0) { throw "sign_manifest failed: $LASTEXITCODE" }
+}
+
+$names = @("$AssetPrefix-$Version-setup.exe", 'update.json')
+if (-not $SkipSign) { $names += 'update.json.sig' }
+$items = foreach ($n in $names) { Get-Item -LiteralPath (Join-Path $OutputDir $n) -ErrorAction Stop }
+$items | Select-Object Name, Length

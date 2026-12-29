@@ -27,7 +27,7 @@ RequestExecutionLevel user
 ShowInstDetails show
 AutoCloseWindow true
 SetCompressor /SOLID lzma
-VIProductVersion "1.0.0.0"
+VIProductVersion "${APP_VERSION}.0"
 VIAddVersionKey "ProductName" "${APP_NAME}"
 VIAddVersionKey "ProductVersion" "${APP_VERSION}"
 VIAddVersionKey "FileDescription" "${APP_NAME} Installer"
@@ -37,8 +37,28 @@ VIAddVersionKey "FileVersion" "${APP_VERSION}"
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "SimpChinese"
 
+; payload-manifest.txt 使用 LF 换行，逐行删除上一版装过的文件（不碰 data/ 等用户数据目录）。
+!macro DeleteListedFiles
+  ${If} ${FileExists} "$INSTDIR\payload-manifest.txt"
+    FileOpen $0 "$INSTDIR\payload-manifest.txt" r
+    ${Do}
+      ClearErrors
+      FileRead $0 $1
+      ${If} ${Errors}
+        ${ExitDo}
+      ${EndIf}
+      StrCpy $1 $1 -1
+      ${If} $1 != ""
+        Delete "$INSTDIR\$1"
+      ${EndIf}
+    ${Loop}
+    FileClose $0
+  ${EndIf}
+!macroend
+
 Section "Install"
   SetShellVarContext current
+  !insertmacro DeleteListedFiles
   SetOutPath "$INSTDIR"
   SetOverwrite on
   File /r "${PAYLOAD_DIR}\*"
@@ -56,12 +76,11 @@ SectionEnd
 
 Section "Uninstall"
   SetShellVarContext current
+  !insertmacro DeleteListedFiles
   Delete "$SMPROGRAMS\StarCodeDev\${APP_NAME}.lnk"
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_ID}"
   DeleteRegKey HKCU "Software\StarCodeDev\${APP_ID}"
-  Delete "$INSTDIR\StarCodeDevUpdater.exe"
-  Delete "$INSTDIR\update.json"
   Delete "$INSTDIR\Uninstall.exe"
-  ; User data directories (including data/) are intentionally preserved.
+  ; 用户数据目录（data/、配置文件等）与运行期产生的日志一律保留。
   RMDir "$INSTDIR"
 SectionEnd

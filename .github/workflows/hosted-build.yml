@@ -27,22 +27,20 @@ jobs:
         shell: pwsh
         run: |
           dotnet publish fixture/FixtureApp.csproj -c Release -r win-x64 --self-contained true -o $env:RUNNER_TEMP/v1
-          (Get-Content fixture/FixtureApp.csproj -Raw).Replace('0.0.1.0','0.0.2.0').Replace('<Version>0.0.1</Version>','<Version>0.0.2</Version>').Replace('<InformationalVersion>0.0.1</InformationalVersion>','<InformationalVersion>0.0.2</InformationalVersion>') | Set-Content fixture/FixtureApp.csproj
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $csproj = Get-Content fixture/FixtureApp.csproj -Raw
+          if (-not $csproj.Contains('<InformationalVersion>0.0.1</InformationalVersion>')) { throw 'fixture version template mismatch' }
+          $csproj.Replace('0.0.1.0','0.0.2.0').Replace('<Version>0.0.1</Version>','<Version>0.0.2</Version>').Replace('<InformationalVersion>0.0.1</InformationalVersion>','<InformationalVersion>0.0.2</InformationalVersion>') | Set-Content fixture/FixtureApp.csproj
           dotnet publish fixture/FixtureApp.csproj -c Release -r win-x64 --self-contained true -o $env:RUNNER_TEMP/v2
-      - name: Test package, upgrade and data preservation
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Test package, tamper rejection, upgrade and data preservation
         shell: pwsh
-        run: |
-          $keys = python scripts/sign_manifest.py --generate-key | ConvertFrom-Json
-          $env:FIXTURE_PRIVATE_KEY = $keys.private
-          $env:FIXTURE_PUBLIC_KEY = $keys.public
-          Copy-Item "$env:RUNNER_TEMP/launcher/StarCodeDevUpdater.exe" "$env:RUNNER_TEMP/v1/"
-          Copy-Item "$env:RUNNER_TEMP/launcher/StarCodeDevUpdater.exe" "$env:RUNNER_TEMP/v2/"
-          & scripts/test-upgrade.ps1 -TestRoot $env:RUNNER_TEMP/update-e2e
+        run: & scripts/test-upgrade.ps1 -TestRoot $env:RUNNER_TEMP/update-e2e
       - uses: actions/upload-artifact@v4
         with:
           name: updater-fixture-installers
           path: |
-            ${{ runner.temp }}/update-e2e/out1/fixture-0.0.1-setup.exe
-            ${{ runner.temp }}/update-e2e/out2/fixture-0.0.2-setup.exe
+            ${{ runner.temp }}/update-e2e/out-0.0.1/fixture-0.0.1-setup.exe
+            ${{ runner.temp }}/update-e2e/out-0.0.2/fixture-0.0.2-setup.exe
           if-no-files-found: error
           retention-days: 3

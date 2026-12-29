@@ -1,4 +1,3 @@
-using System.Net;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -20,7 +19,7 @@ public sealed class ToolConfig
     [JsonPropertyName("arguments")] public string[] Arguments { get; init; } = [];
     [JsonPropertyName("processes")] public string[] Processes { get; init; } = [];
     [JsonPropertyName("public_key")] public string PublicKey { get; init; } = "";
-    [JsonPropertyName("update_seconds")] public int UpdateSeconds { get; init; } = 8;
+    [JsonPropertyName("update_seconds")] public int UpdateSeconds { get; init; } = 1800;
 }
 
 public sealed class UpdateManifest
@@ -39,19 +38,20 @@ public sealed class UpdateManifest
 public sealed class UpdateChecker
 {
     private static readonly Regex StrictVersion = new(@"^\d+\.\d+\.\d+$", RegexOptions.Compiled);
+    private static readonly Regex StrictRepo = new(@"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", RegexOptions.Compiled);
     private readonly HttpClient http;
 
     public UpdateChecker()
     {
         http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false });
         http.DefaultRequestHeaders.UserAgent.ParseAdd("StarCodeDev-Updater/1");
-        http.Timeout = TimeSpan.FromSeconds(25);
+        http.Timeout = TimeSpan.FromSeconds(30);
     }
 
     private static void ValidateUrl(Uri url)
     {
         if (url.Scheme != Uri.UriSchemeHttps && !(url.Scheme == Uri.UriSchemeHttp && url.IsLoopback))
-            throw new InvalidOperationException("更新地址必须是 HTTPS。");
+            throw new InvalidOperationException("更新地址必须是 HTTPS（仅允许回环地址用于本地测试）。");
     }
 
     private async Task<byte[]> GetAsync(Uri url, int maxBytes = 1024 * 1024, CancellationToken ct = default)
@@ -84,8 +84,11 @@ public sealed class UpdateChecker
 
     public async Task<UpdateManifest?> LatestAsync(ToolConfig cfg, CancellationToken ct)
     {
-        var baseUrl = Environment.GetEnvironmentVariable("STARCODEDEV_UPDATE_BASE_URL")?.TrimEnd('/') ?? "https://api.github.com";
-        var prefix = $"{baseUrl}/repos/{cfg.Repository}/releases/latest/download/";
+        if (!StrictRepo.IsMatch(cfg.Repository) || cfg.Repository.Contains(".."))
+            throw new InvalidDataException("更新仓库名不合法。");
+        // 直接走 github.com 的 latest/download 302 跳资产 CDN，避免 api.github.com 匿名 60 次/小时限流。
+        var baseUrl = Environment.GetEnvironmentVariable("STARCODEDEV_UPDATE_BASE_URL")?.TrimEnd('/') ?? "https://github.com";
+        var prefix = $"{baseUrl}/{cfg.Repository}/releases/latest/download/";
         var manifest = JsonSerializer.Deserialize<UpdateManifest>(await GetAsync(new Uri(prefix + "update.json"), ct: ct))
             ?? throw new InvalidDataException("更新清单为空。");
         var signatureBytes = await GetAsync(new Uri(prefix + "update.json.sig"), 4096, ct);
@@ -99,13 +102,19 @@ public sealed class UpdateChecker
         if (!verifier.VerifySignature(signature)) throw new InvalidDataException("更新清单签名无效，已阻止安装。");
         if (manifest.Schema != 1 || manifest.ToolId != cfg.ToolId || manifest.Repository != cfg.Repository ||
             manifest.Asset != $"{cfg.AssetPrefix}-{manifest.Version}-setup.exe" ||
-            manifest.Size <= 0 || manifest.Tag.Contains('/') || manifest.Asset.Contains('/') ||
-            !Regex.IsMatch(manifest.Tag, @"^v\d+\.\d+\.\d+$"))
-            throw new InvalidDataException("更新清单与当前工具不匹配。");
+            manifest.Size <= 0 || manifest.Size > 4L * 1024 * 1024 * 1024 ||
+            manifest.Tag != "v" + manifest.Version ||
+            !Regex.IsMatch(manifest.Version, @"^\d+\.\d+\.\d+$") ||
+            !Regex.IsMatch(cfg.AssetPrefix, @"^[A-Za-z0-9_.-]+$"))
+            throw new InvalidDataException("更新清单与当前工具不匹配或字段非法。");
         if (!StrictVersion.IsMatch(manifest.Version) || !StrictVersion.IsMatch(cfg.Version) ||
             !Version.TryParse(manifest.Version, out var latest) || !Version.TryParse(cfg.Version, out var current))
             throw new InvalidDataException("更新版本号必须是严格的 x.y.z。");
-        if (latest <= current) return null;
+        if (latest <= current)
+        {
+            Log.Write($"远端版本 {manifest.Version} 不大于当前版本 {cfg.Version}，跳过。");
+            return null;
+        }
         if (manifest.Sha256.Length != 64 || !manifest.Sha256.All(Uri.IsHexDigit))
             throw new InvalidDataException("更新包 SHA-256 格式错误。");
         return manifest;
@@ -137,7 +146,7 @@ public sealed class UpdateChecker
                 while ((read = await input.ReadAsync(buffer, ct)) > 0)
                 {
                     length += read;
-                    if (length > manifest.Size) throw new InvalidDataException("更新包大小超过清单。");
+                    if (length > manifest.Size) throw new InvalidDataException("更新包大小超过清单，已阻止安装。");
                     hash.AppendData(buffer, 0, read);
                     await output.WriteAsync(buffer.AsMemory(0, read), ct);
                 }

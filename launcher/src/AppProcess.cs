@@ -13,7 +13,7 @@ public sealed class AppProcess : IDisposable
     public AppProcess(ToolConfig cfg, string installDir)
     {
         this.cfg = cfg;
-        this.installDir = installDir;
+        this.installDir = Path.GetFullPath(installDir);
         job = CreateJobObject(IntPtr.Zero, null);
         if (job == IntPtr.Zero) throw new SystemException("无法创建进程组。");
         var info = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION
@@ -40,10 +40,10 @@ public sealed class AppProcess : IDisposable
             FileName = exe,
             Arguments = string.Join(' ', cfg.Arguments.Select(Quote)),
             WorkingDirectory = installDir,
-            UseShellExecute = true
+            UseShellExecute = false
         }) ?? throw new InvalidOperationException("程序未能启动。");
         if (!AssignProcessToJobObject(job, child.Handle))
-            Log.Write($"进程组登记失败（Win32 {Marshal.GetLastWin32Error()}），退出时将按进程名收尾。");
+            Log.Write($"进程组登记失败（Win32 {Marshal.GetLastWin32Error()}），退出时将按安装目录内路径收尾。");
     }
 
     public static string Quote(string arg)
@@ -52,21 +52,36 @@ public sealed class AppProcess : IDisposable
         return '"' + arg.Replace("\\", "\\\\").Replace("\"", "\\\"") + '"';
     }
 
+    private bool IsUnderInstallDir(Process process)
+    {
+        try
+        {
+            var path = process.MainModule?.FileName;
+            if (string.IsNullOrEmpty(path)) return false;
+            return Path.GetFullPath(path).StartsWith(installDir + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+        }
+        catch { return false; }
+    }
+
     public void Close()
     {
-        var names = cfg.Processes.Append(cfg.Executable).Select(Path.GetFileNameWithoutExtension).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var names = cfg.Processes.Append(cfg.Executable)
+            .Select(Path.GetFileNameWithoutExtension)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
         foreach (var process in Process.GetProcesses())
         {
             try
             {
                 if (!names.Contains(process.ProcessName)) continue;
-                if (!process.CloseMainWindow() && child?.Id == process.Id) process.Kill(true);
-                if (!process.WaitForExit(5000) && (child?.Id == process.Id || cfg.Processes.Contains(process.ProcessName + ".exe", StringComparer.OrdinalIgnoreCase)))
-                    process.Kill(true);
+                // 只关闭安装目录内的进程，绝不误伤用户从其他目录运行的同名程序。
+                var isChild = child != null && child.Id == process.Id;
+                if (!isChild && !IsUnderInstallDir(process)) continue;
+                process.CloseMainWindow();
+                if (!process.WaitForExit(5000)) process.Kill(true);
             }
             catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException)
             {
-                Log.Write($"进程 {process.ProcessName} 退出失败：{e.Message}");
+                Log.Write($"进程收尾跳过或失败：{e.Message}");
             }
             finally { process.Dispose(); }
         }
