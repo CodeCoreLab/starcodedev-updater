@@ -39,7 +39,7 @@ internal static class Program
             };
             tray.ContextMenuStrip.Items.Add("打开工具", null, (_, _) => { try { app.Start(); } catch (Exception e) { ShowError(e); } });
             tray.ContextMenuStrip.Items.Add("检查更新", null, async (_, _) => await CheckAndUpdate());
-            tray.ContextMenuStrip.Items.Add("更新日志", null, (_, _) => Process.Start(new ProcessStartInfo("explorer.exe", "/select,\"" + Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "StarCodeDev", cfg.ToolId, "updater.log") + "\"") { UseShellExecute = true });
+            tray.ContextMenuStrip.Items.Add("更新日志", null, (_, _) => OpenLog());
             tray.ContextMenuStrip.Items.Add(new ToolStripSeparator());
             tray.ContextMenuStrip.Items.Add("退出工具", null, (_, _) => { app.Close(); tray.Visible = false; Application.Exit(); });
             tray.DoubleClick += (_, _) => { try { app.Start(); } catch (Exception e) { ShowError(e); } };
@@ -163,6 +163,12 @@ internal static class Program
             catch (IOException) { Thread.Sleep(100); }
             catch (UnauthorizedAccessException) { Thread.Sleep(100); }
         }
+    }
+
+    private static void OpenLog()
+    {
+        var log = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "StarCodeDev", cfg.ToolId, "updater.log");
+        System.Diagnostics.Process.Start(new ProcessStartInfo("explorer.exe", "/select,\"" + log + "\"") { UseShellExecute = true });
     }
 
     private static void ShowError(Exception e) => MessageBox.Show(e.Message, cfg.ToolName, MessageBoxButtons.OK, MessageBoxIcon.Warning);

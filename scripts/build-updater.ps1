@@ -14,7 +14,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw "Invalid version: $Version" }
-$repoRoot = Split-Path -Parent $PSScriptRoot
+$repoRoot = Resolve-Path (Join-Path $PSScriptRoot '..')
 $project = Join-Path $repoRoot 'launcher/StarCodeDevUpdater.csproj'
 $publish = Join-Path $OutputDir 'publish'
 $payload = Join-Path $OutputDir 'payload'
