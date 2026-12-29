@@ -78,6 +78,11 @@ Section "Install"
   SetOutPath "$INSTDIR"
   SetOverwrite on
   File /r "${PAYLOAD_DIR}\*"
+  ; 可选安装后钩子（如关闭上游自带更新器配置），执行完即删除，不留在安装目录。
+  ${If} ${FileExists} "$INSTDIR\post-install.ps1"
+    ExecWait '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "$INSTDIR\post-install.ps1"'
+    Delete "$INSTDIR\post-install.ps1"
+  ${EndIf}
   WriteRegStr HKCU "Software\StarCodeDev\${APP_ID}" "InstallDir" "$INSTDIR"
   WriteRegStr HKCU "Software\StarCodeDev\${APP_ID}" "Version" "${APP_VERSION}"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
