@@ -45,7 +45,8 @@ public sealed class AppProcess : IDisposable
             FileName = exe,
             Arguments = string.Join(' ', cfg.Arguments.Select(Quote)),
             WorkingDirectory = installDir,
-            UseShellExecute = false
+            UseShellExecute = false,
+            CreateNoWindow = true // 控制台型工具（prompt-forge 等）后台启动时不弹黑窗；GUI 程序此项忽略
         }) ?? throw new InvalidOperationException("程序未能启动。");
         if (job != IntPtr.Zero && !AssignProcessToJobObject(job, child.Handle))
             Log.Write($"进程组登记失败（Win32 {Marshal.GetLastWin32Error()}），退出时将按安装目录内路径收尾。");
