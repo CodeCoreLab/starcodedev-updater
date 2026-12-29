@@ -1,0 +1,157 @@
+using System.Net;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
+using Org.BouncyCastle.Crypto.Parameters;
+using Org.BouncyCastle.Crypto.Signers;
+
+namespace StarCodeDev;
+
+public sealed class ToolConfig
+{
+    [JsonPropertyName("tool_id")] public string ToolId { get; init; } = "";
+    [JsonPropertyName("tool_name")] public string ToolName { get; init; } = "";
+    [JsonPropertyName("version")] public string Version { get; init; } = "";
+    [JsonPropertyName("repository")] public string Repository { get; init; } = "";
+    [JsonPropertyName("asset_prefix")] public string AssetPrefix { get; init; } = "";
+    [JsonPropertyName("executable")] public string Executable { get; init; } = "";
+    [JsonPropertyName("arguments")] public string[] Arguments { get; init; } = [];
+    [JsonPropertyName("processes")] public string[] Processes { get; init; } = [];
+    [JsonPropertyName("public_key")] public string PublicKey { get; init; } = "";
+    [JsonPropertyName("update_seconds")] public int UpdateSeconds { get; init; } = 8;
+}
+
+public sealed class UpdateManifest
+{
+    [JsonPropertyName("schema")] public int Schema { get; init; }
+    [JsonPropertyName("tool_id")] public string ToolId { get; init; } = "";
+    [JsonPropertyName("version")] public string Version { get; init; } = "";
+    [JsonPropertyName("asset")] public string Asset { get; init; } = "";
+    [JsonPropertyName("sha256")] public string Sha256 { get; init; } = "";
+    [JsonPropertyName("size")] public long Size { get; init; }
+    [JsonPropertyName("repository")] public string Repository { get; init; } = "";
+    [JsonPropertyName("tag")] public string Tag { get; init; } = "";
+    public string SigningPayload() => string.Join('\n', ToolId, Version, Asset, Sha256, Size) + "\n";
+}
+
+public sealed class UpdateChecker
+{
+    private static readonly Regex StrictVersion = new(@"^\d+\.\d+\.\d+$", RegexOptions.Compiled);
+    private readonly HttpClient http;
+
+    public UpdateChecker()
+    {
+        http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false });
+        http.DefaultRequestHeaders.UserAgent.ParseAdd("StarCodeDev-Updater/1");
+        http.Timeout = TimeSpan.FromSeconds(25);
+    }
+
+    private static void ValidateUrl(Uri url)
+    {
+        if (url.Scheme != Uri.UriSchemeHttps && !(url.Scheme == Uri.UriSchemeHttp && url.IsLoopback))
+            throw new InvalidOperationException("更新地址必须是 HTTPS。");
+    }
+
+    private async Task<byte[]> GetAsync(Uri url, int maxBytes = 1024 * 1024, CancellationToken ct = default)
+    {
+        for (var i = 0; i < 6; i++)
+        {
+            ValidateUrl(url);
+            using var response = await http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct);
+            if ((int)response.StatusCode is >= 300 and < 400)
+            {
+                var location = response.Headers.Location ?? throw new IOException("下载重定向缺少目标。");
+                url = new Uri(url, location);
+                continue;
+            }
+            response.EnsureSuccessStatusCode();
+            if (response.Content.Headers.ContentLength > maxBytes) throw new IOException("下载超过允许大小。");
+            await using var stream = await response.Content.ReadAsStreamAsync(ct);
+            using var ms = new MemoryStream();
+            var buffer = new byte[81920];
+            int read;
+            while ((read = await stream.ReadAsync(buffer, ct)) > 0)
+            {
+                ms.Write(buffer, 0, read);
+                if (ms.Length > maxBytes) throw new IOException("下载超过允许大小。");
+            }
+            return ms.ToArray();
+        }
+        throw new IOException("更新下载重定向次数过多。");
+    }
+
+    public async Task<UpdateManifest?> LatestAsync(ToolConfig cfg, CancellationToken ct)
+    {
+        var baseUrl = Environment.GetEnvironmentVariable("STARCODEDEV_UPDATE_BASE_URL")?.TrimEnd('/') ?? "https://api.github.com";
+        var prefix = $"{baseUrl}/repos/{cfg.Repository}/releases/latest/download/";
+        var manifest = JsonSerializer.Deserialize<UpdateManifest>(await GetAsync(new Uri(prefix + "update.json"), ct: ct))
+            ?? throw new InvalidDataException("更新清单为空。");
+        var signatureBytes = await GetAsync(new Uri(prefix + "update.json.sig"), 4096, ct);
+        var signature = Convert.FromBase64String(Encoding.UTF8.GetString(signatureBytes).Trim());
+        var publicKey = Convert.FromBase64String(cfg.PublicKey);
+        if (publicKey.Length != 32 || signature.Length != 64) throw new InvalidDataException("更新公钥或签名长度错误。");
+        var verifier = new Ed25519Signer();
+        verifier.Init(false, new Ed25519PublicKeyParameters(publicKey));
+        var payload = Encoding.UTF8.GetBytes(manifest.SigningPayload());
+        verifier.BlockUpdate(payload, 0, payload.Length);
+        if (!verifier.VerifySignature(signature)) throw new InvalidDataException("更新清单签名无效，已阻止安装。");
+        if (manifest.Schema != 1 || manifest.ToolId != cfg.ToolId || manifest.Repository != cfg.Repository ||
+            manifest.Asset != $"{cfg.AssetPrefix}-{manifest.Version}-setup.exe" ||
+            manifest.Size <= 0 || manifest.Tag.Contains('/') || manifest.Asset.Contains('/') ||
+            !Regex.IsMatch(manifest.Tag, @"^v\d+\.\d+\.\d+$"))
+            throw new InvalidDataException("更新清单与当前工具不匹配。");
+        if (!StrictVersion.IsMatch(manifest.Version) || !StrictVersion.IsMatch(cfg.Version) ||
+            !Version.TryParse(manifest.Version, out var latest) || !Version.TryParse(cfg.Version, out var current))
+            throw new InvalidDataException("更新版本号必须是严格的 x.y.z。");
+        if (latest <= current) return null;
+        if (manifest.Sha256.Length != 64 || !manifest.Sha256.All(Uri.IsHexDigit))
+            throw new InvalidDataException("更新包 SHA-256 格式错误。");
+        return manifest;
+    }
+
+    public async Task DownloadAsync(UpdateManifest manifest, string target, CancellationToken ct)
+    {
+        var baseUrl = Environment.GetEnvironmentVariable("STARCODEDEV_UPDATE_DOWNLOAD_BASE_URL")?.TrimEnd('/') ?? "https://github.com";
+        var url = new Uri($"{baseUrl}/{manifest.Repository}/releases/download/{Uri.EscapeDataString(manifest.Tag)}/{Uri.EscapeDataString(manifest.Asset)}");
+        try
+        {
+            for (var redirects = 0; redirects < 6; redirects++)
+            {
+                ValidateUrl(url);
+                using var response = await http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct);
+                if ((int)response.StatusCode is >= 300 and < 400)
+                {
+                    var location = response.Headers.Location ?? throw new IOException("下载重定向缺少目标。");
+                    url = new Uri(url, location);
+                    continue;
+                }
+                response.EnsureSuccessStatusCode();
+                await using var input = await response.Content.ReadAsStreamAsync(ct);
+                await using var output = new FileStream(target, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+                using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                var buffer = new byte[81920];
+                long length = 0;
+                int read;
+                while ((read = await input.ReadAsync(buffer, ct)) > 0)
+                {
+                    length += read;
+                    if (length > manifest.Size) throw new InvalidDataException("更新包大小超过清单。");
+                    hash.AppendData(buffer, 0, read);
+                    await output.WriteAsync(buffer.AsMemory(0, read), ct);
+                }
+                await output.FlushAsync(ct);
+                if (length != manifest.Size || !Convert.ToHexString(hash.GetHashAndReset()).Equals(manifest.Sha256, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException("更新包大小或 SHA-256 不匹配，已阻止安装。");
+                return;
+            }
+            throw new IOException("更新下载重定向次数过多。");
+        }
+        catch
+        {
+            if (File.Exists(target)) File.Delete(target);
+            throw;
+        }
+    }
+}
