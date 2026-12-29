@@ -61,6 +61,10 @@ foreach ($v in @('0.0.1', '0.0.2')) {
     # workflow 已把对应版本的 FixtureApp 发布到 $RUNNER_TEMP/v1 与 v2
     $tag = if ($v -eq '0.0.1') { 'v1' } else { 'v2' }
     Copy-Item (Join-Path $env:RUNNER_TEMP "$tag/FixtureApp.exe") (Join-Path $srcDir 'FixtureApp.exe') -Force
+    if ($v -eq '0.0.1') {
+        # 仅存在于旧版的文件，用于验证升级后旧文件清理逻辑生效。
+        Set-Content -LiteralPath (Join-Path $srcDir 'legacy-only.txt') -Value 'should-be-removed'
+    }
     $outDir = Join-Path $TestRoot ("out-" + $v)
     & (Join-Path $PSScriptRoot 'release-package.ps1') -ToolId 'fixture' -ToolName 'Update Fixture' -Version $v -Repository 'fixture/repo' -Executable 'FixtureApp.exe' -PayloadDir $srcDir -PublicKey $env:FIXTURE_PUBLIC_KEY -PrivateKey $env:FIXTURE_PRIVATE_KEY -OutputDir $outDir -AssetPrefix 'fixture'
     Assert-LastExit "package $v"
@@ -148,7 +152,9 @@ $install = Join-Path $TestRoot 'installed'
 $s = Start-Process (Join-Path $TestRoot 'out-0.0.1/fixture-0.0.1-setup.exe') -ArgumentList "/S","/D=$install" -Wait -PassThru -WindowStyle Hidden
 if ($s.ExitCode -ne 0) { throw "initial install failed: $($s.ExitCode)" }
 if (-not (Test-Path "$install/StarCodeDevUpdater.exe")) { throw 'launcher not installed' }
+New-Item -ItemType Directory -Force -Path "$install/data" | Out-Null
 Set-Content -LiteralPath "$install/data/keep.txt" -Value 'preserve-this-data'
+if (-not (Test-Path "$install/legacy-only.txt")) { throw 'legacy-only.txt missing before upgrade (test setup broken)' }
 # 放一个只属于 0.0.1 的旧文件？通过修改 payload 清单不现实，直接断言新文件覆盖与版本号变化。
 $serverRoot = Join-Path $TestRoot 'http'
 New-Item -ItemType Directory -Force -Path "$serverRoot/fixture/repo/releases/latest/download","$serverRoot/fixture/repo/releases/download/v0.0.2" | Out-Null
@@ -177,6 +183,7 @@ try {
     $cfgNow = Get-Content "$install/update-config.json" -Raw | ConvertFrom-Json
     if ($cfgNow.version -ne '0.0.2') { throw "update-config.json version was not updated to 0.0.2 (got $($cfgNow.version))" }
     if ((Get-Content "$install/data/keep.txt" -Raw).Trim() -ne 'preserve-this-data') { throw 'Data not preserved' }
+    if (Test-Path "$install/legacy-only.txt") { throw 'Stale file legacy-only.txt was NOT cleaned up by payload-manifest' }
     $launchers = Get-Process StarCodeDevUpdater -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq "$install/StarCodeDevUpdater.exe" }
     $biz = Get-Process FixtureApp -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq "$install/FixtureApp.exe" }
     if (-not $launchers) { throw 'Restarted StarCodeDevUpdater.exe is not running after upgrade' }
