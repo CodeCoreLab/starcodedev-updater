@@ -11,7 +11,9 @@ param(
     [string]$AssetPrefix = $ToolId,
     [string[]]$Arguments = @(),
     [string[]]$Processes = @(),
-    [int]$UpdateSeconds = 1800
+    [int]$UpdateSeconds = 1800,
+    [switch]$RequireAdmin,
+    [switch]$NoShortcuts
 )
 $ErrorActionPreference = 'Stop'
 if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw "Invalid version: $Version" }
@@ -25,12 +27,20 @@ $payload = Join-Path $OutputDir 'payload'
 if (Test-Path $payload) { Remove-Item $payload -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $publish,$payload | Out-Null
 
+$manifestPath = if ($RequireAdmin) { Join-Path $repoRoot 'launcher/app.admin.manifest' } else { Join-Path $repoRoot 'launcher/app.manifest' }
 $launcherExe = $env:STARCODEDEV_LAUNCHER_EXE
-if (-not $launcherExe) {
-    dotnet publish $project -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:PublishReadyToRun=false -p:EnableCompressionInSingleFile=true -o $publish
+# 缓存键按是否管理员区分，避免把 asInvoker 启动器误用于 requireAdministrator 工具。
+$cacheKey = if ($RequireAdmin) { 'STARCODEDEV_LAUNCHER_ADMIN_EXE' } else { 'STARCODEDEV_LAUNCHER_EXE' }
+if ($env:STARCODEDEV_LAUNCHER_EXE -and -not $RequireAdmin) {
+    # 显式指定环境变量时仅用于非提权场景
+} elseif (-not (Get-Item "Env:$cacheKey" -ErrorAction SilentlyContinue)) {
+    $pubDir = Join-Path $publish ($(if ($RequireAdmin) { 'admin' } else { 'user' }))
+    dotnet publish $project -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:PublishReadyToRun=false -p:EnableCompressionInSingleFile=true -p:ApplicationManifest="$manifestPath" -o $pubDir
     if ($LASTEXITCODE -ne 0) { throw 'dotnet publish failed' }
-    $launcherExe = Join-Path $publish 'StarCodeDevUpdater.exe'
+    Set-Item "Env:$cacheKey" (Join-Path $pubDir 'StarCodeDevUpdater.exe')
 }
+$launcherExe = (Get-Item "Env:$cacheKey" -ErrorAction SilentlyContinue)?.Value
+if (-not $launcherExe) { $launcherExe = $env:STARCODEDEV_LAUNCHER_EXE }
 if (-not (Test-Path -LiteralPath $launcherExe)) { throw "Launcher missing: $launcherExe" }
 
 Copy-Item -Recurse -Force (Join-Path $PayloadDir '*') $payload
@@ -75,9 +85,21 @@ if (-not (Test-Path -LiteralPath $makensis)) { throw "makensis.exe not found (ch
 Write-Host "Using NSIS: $makensis"
 
 $setup = [IO.Path]::GetFullPath((Join-Path $OutputDir "$AssetPrefix-$Version-setup.exe"))
+$nsisArgs = @(
+    "-V4",
+    "-DAPP_ID=$ToolId",
+    "-DAPP_NAME=$ToolName",
+    "-DAPP_VERSION=$Version",
+    "-DPAYLOAD_DIR=$payload",
+    "-DSETUP_NAME=$AssetPrefix-$Version-setup",
+    "-DOUT_FILE=$setup",
+    "-DAPP_ICON=$Executable"
+)
+if ($RequireAdmin) { $nsisArgs += "-DREQUEST_EXEC_LEVEL=admin" }
+if ($NoShortcuts) { $nsisArgs += "-DNO_SHORTCUTS=1" }
 Push-Location $OutputDir
 try {
-    & $makensis "-V4" "-DAPP_ID=$ToolId" "-DAPP_NAME=$ToolName" "-DAPP_VERSION=$Version" "-DPAYLOAD_DIR=$payload" "-DSETUP_NAME=$AssetPrefix-$Version-setup" "-DOUT_FILE=$setup" $installerNsi
+    & $makensis @nsisArgs $installerNsi
     if ($LASTEXITCODE -ne 0) { throw "makensis failed: $LASTEXITCODE" }
 } finally { Pop-Location }
 if (-not (Test-Path -LiteralPath $setup)) { throw "Installer missing: $setup" }

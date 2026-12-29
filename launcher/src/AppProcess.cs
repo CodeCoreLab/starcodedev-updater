@@ -73,22 +73,49 @@ public sealed class AppProcess : IDisposable
         var names = cfg.Processes.Append(cfg.Executable)
             .Select(Path.GetFileNameWithoutExtension)
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var targets = new List<Process>();
         foreach (var process in Process.GetProcesses())
         {
             try
             {
-                if (!names.Contains(process.ProcessName)) continue;
+                if (!names.Contains(process.ProcessName)) { process.Dispose(); continue; }
                 // 只关闭安装目录内的进程，绝不误伤用户从其他目录运行的同名程序。
                 var isChild = child != null && child.Id == process.Id;
-                if (!isChild && !IsUnderInstallDir(process)) continue;
-                process.CloseMainWindow();
-                if (!process.WaitForExit(5000)) process.Kill(true);
+                if (!isChild && !IsUnderInstallDir(process)) { process.Dispose(); continue; }
+                targets.Add(process);
+            }
+            catch
+            {
+                process.Dispose();
+            }
+        }
+        // 1) 先并发发 WM_CLOSE（允许应用正常清理数据）
+        foreach (var p in targets)
+        {
+            try { p.CloseMainWindow(); } catch { }
+        }
+        var deadline = DateTime.UtcNow.AddSeconds(6);
+        while (DateTime.UtcNow < deadline && targets.Any(p => { try { return !p.HasExited; } catch { return false; } }))
+        {
+            Thread.Sleep(150);
+        }
+        // 2) 对「关闭最小化到托盘」（prevent_close）的残留进程做强杀兜底（含整棵子进程树）
+        foreach (var p in targets)
+        {
+            try
+            {
+                if (!p.HasExited)
+                {
+                    Log.Write($"进程 {p.ProcessName} (PID {p.Id}) 未响应关闭请求（可能常驻托盘），强制结束。");
+                    p.Kill(true);
+                    p.WaitForExit(5000);
+                }
             }
             catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException)
             {
-                Log.Write($"进程收尾跳过或失败：{e.Message}");
+                Log.Write($"进程收尾异常：{e.Message}");
             }
-            finally { process.Dispose(); }
+            finally { p.Dispose(); }
         }
         try { if (job != IntPtr.Zero) TerminateJobObject(job, 0); } catch { }
         try { child?.WaitForExit(5000); } catch { }

@@ -18,6 +18,9 @@ Unicode true
 !ifndef SETUP_NAME
   !define SETUP_NAME "${APP_ID}-${APP_VERSION}-setup"
 !endif
+!ifndef APP_ICON
+  !define APP_ICON "StarCodeDevUpdater.exe"
+!endif
 
 Name "${APP_NAME}"
 !ifdef OUT_FILE
@@ -27,7 +30,11 @@ Name "${APP_NAME}"
 !endif
 InstallDir "$LOCALAPPDATA\StarCodeDev\${APP_ID}"
 InstallDirRegKey HKCU "Software\StarCodeDev\${APP_ID}" "InstallDir"
-RequestExecutionLevel user
+!ifdef REQUEST_EXEC_LEVEL
+  RequestExecutionLevel ${REQUEST_EXEC_LEVEL}
+!else
+  RequestExecutionLevel user
+!endif
 ShowInstDetails show
 AutoCloseWindow true
 SetCompressor lzma
@@ -75,13 +82,19 @@ Section "Install"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_ID}" "QuietUninstallString" '"$INSTDIR\Uninstall.exe" /S'
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_ID}" "InstallLocation" "$INSTDIR"
   CreateDirectory "$SMPROGRAMS\StarCodeDev"
-  CreateShortcut "$SMPROGRAMS\StarCodeDev\${APP_NAME}.lnk" "$INSTDIR\StarCodeDevUpdater.exe" "" "$INSTDIR\StarCodeDevUpdater.exe" 0
+  !ifndef NO_SHORTCUTS
+    CreateShortcut "$SMPROGRAMS\StarCodeDev\${APP_NAME}.lnk" "$INSTDIR\StarCodeDevUpdater.exe" "" "$INSTDIR\${APP_ICON}" 0
+    CreateShortcut "$DESKTOP\${APP_NAME}.lnk" "$INSTDIR\StarCodeDevUpdater.exe" "" "$INSTDIR\${APP_ICON}" 0
+  !endif
 SectionEnd
 
 Section "Uninstall"
   SetShellVarContext current
   !insertmacro DeleteListedFiles
-  Delete "$SMPROGRAMS\StarCodeDev\${APP_NAME}.lnk"
+  !ifndef NO_SHORTCUTS
+    Delete "$SMPROGRAMS\StarCodeDev\${APP_NAME}.lnk"
+    Delete "$DESKTOP\${APP_NAME}.lnk"
+  !endif
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_ID}"
   DeleteRegKey HKCU "Software\StarCodeDev\${APP_ID}"
   Delete "$INSTDIR\Uninstall.exe"
