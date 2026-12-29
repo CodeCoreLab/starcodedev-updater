@@ -10,6 +10,21 @@ function Assert-LastExit([string]$what) {
     if ($LASTEXITCODE -ne 0) { throw "$what failed: $LASTEXITCODE" }
 }
 
+function Get-SafeContent([string]$p) {
+    if (Test-Path -LiteralPath $p) { return (Get-Content -LiteralPath $p -Raw -ErrorAction SilentlyContinue) }
+    return "<MISSING: $p>"
+}
+
+function Dump-Diagnostics([string]$installDir) {
+    Write-Host "=== Installed dir listing: $installDir ==="
+    Get-ChildItem $installDir -Force -ErrorAction SilentlyContinue | Select-Object Name, Length | Format-Table | Out-String | Write-Host
+    Write-Host "=== updater.log ==="
+    $log = "$env:LOCALAPPDATA/StarCodeDev/fixture/updater.log"
+    if (Test-Path $log) { Get-Content $log -ErrorAction SilentlyContinue | Write-Host } else { Write-Host "(no updater.log)" }
+    Write-Host "=== Running processes ==="
+    Get-Process StarCodeDevUpdater,FixtureApp,python -ErrorAction SilentlyContinue | Select-Object Id, ProcessName, Path | Format-Table | Out-String | Write-Host
+}
+
 function Stop-FixtureProcesses([string]$root) {
     Get-Process StarCodeDevUpdater,FixtureApp -ErrorAction SilentlyContinue | ForEach-Object {
         try {
@@ -75,16 +90,16 @@ $env:STARCODEDEV_UPDATE_DOWNLOAD_BASE_URL = 'http://127.0.0.1:18761'
 try {
     $null = Start-Process "$badSigInstall/StarCodeDevUpdater.exe" -WorkingDirectory $badSigInstall -PassThru
     Start-Sleep -Seconds 18
-    $cfgAfter = Get-Content "$badSigInstall/update-config.json" -Raw | ConvertFrom-Json
-    $verAfter = (Get-Content "$badSigInstall/running-version.txt" -Raw).Trim()
-    $logA = Get-Content "$env:LOCALAPPDATA/StarCodeDev/fixture/updater.log" -Raw
-    if ($cfgAfter.version -ne '0.0.1' -or $verAfter -ne '0.0.1') { throw "Bad signature was NOT rejected! cfg=$($cfgAfter.version) running=$verAfter" }
-    if ($logA -notmatch '更新清单签名无效，已阻止安装') {
-        Get-Content "$env:LOCALAPPDATA/StarCodeDev/fixture/updater.log" | Write-Host
-        throw 'Bad signature log did not contain expected rejection reason: 更新清单签名无效'
+    $cfgText = Get-SafeContent "$badSigInstall/update-config.json"
+    $cfgVer = try { ($cfgText | ConvertFrom-Json).version } catch { '<INVALID-JSON>' }
+    $verAfter = (Get-SafeContent "$badSigInstall/running-version.txt").Trim()
+    $logA = Get-SafeContent "$env:LOCALAPPDATA/StarCodeDev/fixture/updater.log"
+    if ($cfgVer -ne '0.0.1' -or $verAfter -ne '0.0.1' -or $logA -notmatch '更新清单签名无效，已阻止安装') {
+        Dump-Diagnostics $badSigInstall
+        throw "Negative A failed: cfg=$cfgVer running=$verAfter logHasSigReject=$($logA -match '更新清单签名无效，已阻止安装')"
     }
     $bizRunning = Get-Process FixtureApp -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$badSigInstall*" }
-    if (-not $bizRunning) { throw 'FixtureApp was closed even though update was rejected before apply' }
+    if (-not $bizRunning) { Dump-Diagnostics $badSigInstall; throw 'FixtureApp was closed even though update was rejected before apply' }
     Write-Host 'NEGATIVE PASS A: forged signature rejected with exact reason, business app kept running.'
 } finally {
     Stop-FixtureProcesses $badSigInstall
@@ -112,16 +127,16 @@ try {
     Remove-Item "$env:LOCALAPPDATA/StarCodeDev/fixture/updater.log" -Force -ErrorAction SilentlyContinue
     $null = Start-Process "$badHashInstall/StarCodeDevUpdater.exe" -WorkingDirectory $badHashInstall -PassThru
     Start-Sleep -Seconds 18
-    $cfgAfter = Get-Content "$badHashInstall/update-config.json" -Raw | ConvertFrom-Json
-    $verAfter = (Get-Content "$badHashInstall/running-version.txt" -Raw).Trim()
-    $logB = Get-Content "$env:LOCALAPPDATA/StarCodeDev/fixture/updater.log" -Raw
-    if ($cfgAfter.version -ne '0.0.1' -or $verAfter -ne '0.0.1') { throw "Tampered package was NOT rejected! cfg=$($cfgAfter.version) running=$verAfter" }
-    if ($logB -notmatch '大小超过清单|大小或 SHA-256 不匹配') {
-        Get-Content "$env:LOCALAPPDATA/StarCodeDev/fixture/updater.log" | Write-Host
-        throw 'Tampered package log did not contain expected hash/size rejection reason'
+    $cfgText = Get-SafeContent "$badHashInstall/update-config.json"
+    $cfgVer = try { ($cfgText | ConvertFrom-Json).version } catch { '<INVALID-JSON>' }
+    $verAfter = (Get-SafeContent "$badHashInstall/running-version.txt").Trim()
+    $logB = Get-SafeContent "$env:LOCALAPPDATA/StarCodeDev/fixture/updater.log"
+    if ($cfgVer -ne '0.0.1' -or $verAfter -ne '0.0.1' -or $logB -notmatch '大小超过清单|大小或 SHA-256 不匹配') {
+        Dump-Diagnostics $badHashInstall
+        throw "Negative B failed: cfg=$cfgVer running=$verAfter"
     }
     $bizRunning = Get-Process FixtureApp -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$badHashInstall*" }
-    if (-not $bizRunning) { throw 'FixtureApp was closed even though hash check failed' }
+    if (-not $bizRunning) { Dump-Diagnostics $badHashInstall; throw 'FixtureApp was closed even though hash check failed' }
     Write-Host 'NEGATIVE PASS B: tampered installer rejected with exact reason, business app kept running.'
 } finally {
     Stop-FixtureProcesses $badHashInstall
