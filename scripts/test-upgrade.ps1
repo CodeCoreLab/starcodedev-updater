@@ -181,13 +181,17 @@ try {
         throw "Upgrade did not reach 0.0.2; actual=$actual"
     }
     $cfgNow = Get-Content "$install/update-config.json" -Raw | ConvertFrom-Json
-    if ($cfgNow.version -ne '0.0.2') { throw "update-config.json version was not updated to 0.0.2 (got $($cfgNow.version))" }
-    if ((Get-Content "$install/data/keep.txt" -Raw).Trim() -ne 'preserve-this-data') { throw 'Data not preserved' }
-    if (Test-Path "$install/legacy-only.txt") { throw 'Stale file legacy-only.txt was NOT cleaned up by payload-manifest' }
-    $launchers = Get-Process StarCodeDevUpdater -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq "$install/StarCodeDevUpdater.exe" }
-    $biz = Get-Process FixtureApp -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq "$install/FixtureApp.exe" }
-    if (-not $launchers) { throw 'Restarted StarCodeDevUpdater.exe is not running after upgrade' }
-    if (-not $biz) { throw 'Restarted FixtureApp.exe is not running after upgrade' }
+    if ($cfgNow.version -ne '0.0.2') { Dump-Diagnostics $install; throw "update-config.json version was not updated to 0.0.2 (got $($cfgNow.version))" }
+    if ((Get-Content "$install/data/keep.txt" -Raw).Trim() -ne 'preserve-this-data') { Dump-Diagnostics $install; throw 'Data not preserved' }
+    if (Test-Path "$install/legacy-only.txt") { Dump-Diagnostics $install; throw 'Stale file legacy-only.txt was NOT cleaned up by payload-manifest' }
+    $launchers = $null; $biz = $null
+    for ($i = 0; $i -lt 15; $i++) {
+        $launchers = @(Get-Process StarCodeDevUpdater -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.Equals("$install\StarCodeDevUpdater.exe", [StringComparison]::OrdinalIgnoreCase) })
+        $biz = @(Get-Process FixtureApp -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.Equals("$install\FixtureApp.exe", [StringComparison]::OrdinalIgnoreCase) })
+        if ($launchers.Count -ge 1 -and $biz.Count -ge 1) { break }
+        Start-Sleep -Seconds 2
+    }
+    if ($launchers.Count -lt 1 -or $biz.Count -lt 1) { Dump-Diagnostics $install; throw "Restarted processes not running after upgrade: launchers=$($launchers.Count) biz=$($biz.Count)" }
     $logPos = Get-Content "$env:LOCALAPPDATA/StarCodeDev/fixture/updater.log" -Raw
     if ($logPos -notmatch '安装完成，启动新版本') { throw 'Install completion marker missing in log' }
     Write-Host 'UPGRADE PASS: 0.0.1 -> 0.0.2 auto closed, installed silently, restarted launcher+biz, data preserved.'
