@@ -47,7 +47,9 @@ public sealed class UpdateChecker
     {
         http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false });
         http.DefaultRequestHeaders.UserAgent.ParseAdd("StarCodeDev-Updater/1");
-        http.Timeout = TimeSpan.FromSeconds(30);
+        // HttpClient.Timeout 覆盖整个响应体读取，大安装包下载超过 30 秒会被中途取消；
+        // 因此全局不设超时：元数据请求在 GetAsync 内单独限时，下载由调用方 CancellationToken 限时。
+        http.Timeout = Timeout.InfiniteTimeSpan;
     }
 
     private static void ValidateUrl(Uri url)
@@ -58,10 +60,13 @@ public sealed class UpdateChecker
 
     private async Task<byte[]> GetAsync(Uri url, int maxBytes = 1024 * 1024, CancellationToken ct = default)
     {
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(30));
+        var token = timeoutCts.Token;
         for (var i = 0; i < 6; i++)
         {
             ValidateUrl(url);
-            using var response = await http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct);
+            using var response = await http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, token);
             if ((int)response.StatusCode is >= 300 and < 400)
             {
                 var location = response.Headers.Location ?? throw new IOException("下载重定向缺少目标。");
@@ -70,11 +75,11 @@ public sealed class UpdateChecker
             }
             response.EnsureSuccessStatusCode();
             if (response.Content.Headers.ContentLength > maxBytes) throw new IOException("下载超过允许大小。");
-            await using var stream = await response.Content.ReadAsStreamAsync(ct);
+            await using var stream = await response.Content.ReadAsStreamAsync(token);
             using var ms = new MemoryStream();
             var buffer = new byte[81920];
             int read;
-            while ((read = await stream.ReadAsync(buffer, ct)) > 0)
+            while ((read = await stream.ReadAsync(buffer, token)) > 0)
             {
                 ms.Write(buffer, 0, read);
                 if (ms.Length > maxBytes) throw new IOException("下载超过允许大小。");

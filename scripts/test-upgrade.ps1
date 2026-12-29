@@ -47,6 +47,35 @@ function Start-MockFeed([string]$serverRoot, [int]$port) {
     return $server
 }
 
+function Start-SlowFeed([string]$serverRoot, [int]$port) {
+    # 安装包响应故意延迟 32 秒：HttpClient 全局 30 秒超时会在此处截断大文件下载，用于回归验证。
+    $script = Join-Path (Split-Path $serverRoot -Parent) 'slow_feed.py'
+    @'
+import http.server, sys, time
+root, port = sys.argv[1], int(sys.argv[2])
+class Handler(http.server.SimpleHTTPRequestHandler):
+    def __init__(self, *a, **k):
+        super().__init__(*a, directory=root, **k)
+    def do_GET(self):
+        if self.path.endswith('-setup.exe'):
+            time.sleep(32)
+        super().do_GET()
+    def log_message(self, *a):
+        pass
+http.server.ThreadingHTTPServer(('127.0.0.1', port), Handler).serve_forever()
+'@ | Set-Content -LiteralPath $script -Encoding ascii
+    $server = Start-Process $python -ArgumentList $script,$serverRoot,"$port" -PassThru -WindowStyle Hidden
+    $ok = $false
+    for ($i = 0; $i -lt 30; $i++) {
+        try {
+            $null = Invoke-WebRequest -Uri "http://127.0.0.1:$port/" -UseBasicParsing -TimeoutSec 2
+            $ok = $true; break
+        } catch { Start-Sleep -Milliseconds 300 }
+    }
+    if (-not $ok) { Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue; throw "Slow HTTP server on port $port did not start" }
+    return $server
+}
+
 # ---- 1. 构造两个版本的安装包（同一密钥对、同一 tool_id 基础参数） ----
 $keys = & $python (Join-Path $PSScriptRoot 'sign_manifest.py') --generate-key | ConvertFrom-Json
 Assert-LastExit 'generate-key'
@@ -148,7 +177,7 @@ try {
 }
 
 # ---- 4. 正向场景：真实 0.0.1 -> 0.0.2 自动关闭、静默安装、自动重启、保留用户数据、清理旧文件 ----
-$install = Join-Path $TestRoot 'installed'
+$install = Join-Path $TestRoot 'installed folder'
 $s = Start-Process (Join-Path $TestRoot 'out-0.0.1/fixture-0.0.1-setup.exe') -ArgumentList "/S","/D=$install" -Wait -PassThru -WindowStyle Hidden
 if ($s.ExitCode -ne 0) { throw "initial install failed: $($s.ExitCode)" }
 if (-not (Test-Path "$install/StarCodeDevUpdater.exe")) { throw 'launcher not installed' }
@@ -160,7 +189,7 @@ $serverRoot = Join-Path $TestRoot 'http'
 New-Item -ItemType Directory -Force -Path "$serverRoot/fixture/repo/releases/latest/download","$serverRoot/fixture/repo/releases/download/v0.0.2" | Out-Null
 Copy-Item "$TestRoot/out-0.0.2/update.json*" "$serverRoot/fixture/repo/releases/latest/download/"
 Copy-Item "$TestRoot/out-0.0.2/fixture-0.0.2-setup.exe" "$serverRoot/fixture/repo/releases/download/v0.0.2/"
-$server = Start-MockFeed $serverRoot 18765
+$server = Start-SlowFeed $serverRoot 18765
 $env:STARCODEDEV_UPDATE_BASE_URL = 'http://127.0.0.1:18765'
 $env:STARCODEDEV_UPDATE_DOWNLOAD_BASE_URL = 'http://127.0.0.1:18765'
 try {

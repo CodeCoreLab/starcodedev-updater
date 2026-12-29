@@ -158,7 +158,7 @@ internal static class Program
         {
             updating = true;
             var client = new UpdateChecker();
-            using var cts = new CancellationTokenSource(TimeSpan.FromMinutes(10));
+            using var cts = new CancellationTokenSource(TimeSpan.FromMinutes(30));
             var manifest = await client.LatestAsync(cfg, cts.Token);
             if (manifest == null)
             {
@@ -246,16 +246,18 @@ internal static class Program
             }
             catch (ArgumentException) { /* 父进程已退出 */ }
             WaitForFileUnlocked(Path.Combine(target, "StarCodeDevUpdater.exe"));
+            if (target.Contains('"') || target.Contains('\r') || target.Contains('\n'))
+                throw new InvalidOperationException("安装目录路径包含非法字符。");
             Log.Write($"开始静默安装：{installer}");
             var psi = new ProcessStartInfo
             {
                 FileName = installer,
+                // NSIS 要求 /D= 为最后一项且不能带引号；ArgumentList 会给含空格路径自动加引号，故用原始命令行。
+                Arguments = "/S /D=" + target,
                 WorkingDirectory = target,
                 UseShellExecute = false,
                 CreateNoWindow = true
             };
-            psi.ArgumentList.Add("/S");
-            psi.ArgumentList.Add("/D=" + target); // NSIS 要求 /D 为最后一项且不加引号
             using var p = Process.Start(psi) ?? throw new InvalidOperationException("安装程序未启动。");
             if (!p.WaitForExit(30 * 60 * 1000))
             {

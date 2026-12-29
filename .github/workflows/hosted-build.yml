@@ -3,7 +3,7 @@ name: hosted-build
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches: [master]
 
 permissions:
   contents: read

@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Text;
 
 namespace StarCodeDev;
 
@@ -55,7 +56,28 @@ public sealed class AppProcess : IDisposable
     public static string Quote(string arg)
     {
         if (arg.Length > 0 && arg.All(c => !char.IsWhiteSpace(c) && c != '"')) return arg;
-        return '"' + arg.Replace("\\", "\\\\").Replace("\"", "\\\"") + '"';
+        // 按 Windows 命令行解析规则转义：仅引号前的反斜杠需要加倍，末尾反斜杠需加倍以配合闭合引号。
+        var sb = new StringBuilder();
+        sb.Append('"');
+        var backslashes = 0;
+        foreach (var c in arg)
+        {
+            if (c == '\\') { backslashes++; continue; }
+            if (c == '"')
+            {
+                sb.Append('\\', backslashes * 2 + 1);
+                sb.Append('"');
+            }
+            else
+            {
+                sb.Append('\\', backslashes);
+                sb.Append(c);
+            }
+            backslashes = 0;
+        }
+        sb.Append('\\', backslashes * 2);
+        sb.Append('"');
+        return sb.ToString();
     }
 
     private bool IsUnderInstallDir(Process process)
