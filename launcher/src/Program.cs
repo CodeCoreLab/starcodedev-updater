@@ -27,11 +27,17 @@ internal static class Program
                 ?? throw new InvalidDataException("更新配置为空。");
             ValidateConfig(cfg);
             Log.Init(cfg.ToolId);
+            // CLI 型工具（如 memkit）：带参数调用时原样透传给业务 exe，保持 stdio 与退出码语义。
+            if (!cfg.LaunchOnStart && args.Length > 0)
+                return ForwardCli(args);
             using var single = new Mutex(true, "Local\\StarCodeDev." + cfg.ToolId, out var created);
             if (!created) return 0;
             Log.Write($"启动 {cfg.ToolName} v{cfg.Version}（目录 {installDir}）");
-            app = new AppProcess(cfg, installDir);
-            app.Start();
+            if (cfg.LaunchOnStart)
+            {
+                app = new AppProcess(cfg, installDir);
+                app.Start();
+            }
             tray = new NotifyIcon
             {
                 Icon = Icon.ExtractAssociatedIcon(Path.Combine(installDir, cfg.Executable)) ?? SystemIcons.Application,
@@ -39,12 +45,14 @@ internal static class Program
                 Visible = true,
                 ContextMenuStrip = new ContextMenuStrip()
             };
-            tray.ContextMenuStrip.Items.Add("打开工具", null, (_, _) => { try { app.Start(); } catch (Exception e) { ShowError(e); } });
+            if (cfg.LaunchOnStart)
+                tray.ContextMenuStrip.Items.Add("打开工具", null, (_, _) => { try { app.Start(); } catch (Exception e) { ShowError(e); } });
             tray.ContextMenuStrip.Items.Add("检查更新", null, async (_, _) => await CheckAndUpdate());
             tray.ContextMenuStrip.Items.Add("更新日志", null, (_, _) => OpenLog());
             tray.ContextMenuStrip.Items.Add(new ToolStripSeparator());
-            tray.ContextMenuStrip.Items.Add("退出工具", null, (_, _) => { app.Close(); tray.Visible = false; Application.Exit(); });
-            tray.DoubleClick += (_, _) => { try { app.Start(); } catch (Exception e) { ShowError(e); } };
+            tray.ContextMenuStrip.Items.Add("退出工具", null, (_, _) => { app?.Close(); tray.Visible = false; Application.Exit(); });
+            if (cfg.LaunchOnStart)
+                tray.DoubleClick += (_, _) => { try { app!.Start(); } catch (Exception e) { ShowError(e); } };
             var intervalSeconds = cfg.UpdateSeconds;
             var overrideSeconds = Environment.GetEnvironmentVariable("STARCODEDEV_UPDATE_SECONDS");
             if (int.TryParse(overrideSeconds, out var customSeconds) && customSeconds >= 2)
@@ -77,13 +85,30 @@ internal static class Program
             c.Executable.Contains("..") || c.Executable.Contains('/') || c.Executable.Contains('\\') ||
             string.IsNullOrWhiteSpace(c.Repository) || c.Repository.Split('/').Length != 2 ||
             string.IsNullOrWhiteSpace(c.Version) || !Regex.IsMatch(c.Version, @"^\d+\.\d+\.\d+$") ||
-            string.IsNullOrWhiteSpace(c.AssetPrefix) || !Regex.IsMatch(c.AssetPrefix, @"^[A-Za-z0-9_.-]+$"))
+            string.IsNullOrWhiteSpace(c.AssetPrefix) || !Regex.IsMatch(c.AssetPrefix, @"^[A-Za-z0-9_.-]+$") ||
+            (!string.IsNullOrWhiteSpace(c.ReleaseTag) && !Regex.IsMatch(c.ReleaseTag, @"^[A-Za-z0-9_.-]+$")))
             throw new InvalidDataException("更新配置不完整或程序路径不合法。");
         if (Convert.FromBase64String(c.PublicKey).Length != 32)
             throw new InvalidDataException("更新公钥不合法。");
     }
 
     private static string Truncate(string text, int length) => text.Length <= length ? text : text[..length];
+
+    // CLI/MCP 透传：不写日志到 stdout（避免污染 MCP JSON-RPC 流），只用进程参数直通子进程。
+    private static int ForwardCli(string[] args)
+    {
+        var exe = Path.Combine(installDir, cfg.Executable);
+        if (!File.Exists(exe))
+        {
+            Console.Error.WriteLine("找不到程序：" + exe);
+            return 1;
+        }
+        var psi = new ProcessStartInfo { FileName = exe, WorkingDirectory = installDir, UseShellExecute = false };
+        foreach (var a in args) psi.ArgumentList.Add(a);
+        using var p = Process.Start(psi) ?? throw new InvalidOperationException("程序未能启动。");
+        p.WaitForExit();
+        return p.ExitCode;
+    }
 
     private static async Task CheckAndUpdate()
     {

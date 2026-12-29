@@ -15,16 +15,18 @@ param(
     [int]$UpdateSeconds = 1800,
     [switch]$SkipSign,
     [switch]$RequireAdmin,
-    [switch]$NoShortcuts
+    [switch]$NoShortcuts,
+    [string]$ReleaseTag = '',
+    [bool]$LaunchOnStart = $true
 )
 $ErrorActionPreference = 'Stop'
 if (-not $SkipSign -and [string]::IsNullOrWhiteSpace($PrivateKey)) { throw 'PrivateKey (or STARCODEDEV_SIGNING_PRIVATE_KEY) is required unless -SkipSign' }
 $python = if ($env:PYTHON) { $env:PYTHON } else { 'python' }
 
-& (Join-Path $PSScriptRoot 'build-updater.ps1') -ToolId $ToolId -ToolName $ToolName -Version $Version -Repository $Repository -Executable $Executable -PayloadDir $PayloadDir -PublicKey $PublicKey -OutputDir $OutputDir -AssetPrefix $AssetPrefix -Arguments $Arguments -Processes $Processes -UpdateSeconds $UpdateSeconds -RequireAdmin:$RequireAdmin -NoShortcuts:$NoShortcuts
+& (Join-Path $PSScriptRoot 'build-updater.ps1') -ToolId $ToolId -ToolName $ToolName -Version $Version -Repository $Repository -Executable $Executable -PayloadDir $PayloadDir -PublicKey $PublicKey -OutputDir $OutputDir -AssetPrefix $AssetPrefix -Arguments $Arguments -Processes $Processes -UpdateSeconds $UpdateSeconds -RequireAdmin:$RequireAdmin -NoShortcuts:$NoShortcuts -ReleaseTag $ReleaseTag -LaunchOnStart $LaunchOnStart
 if ($LASTEXITCODE -ne 0) { throw "build-updater failed: $LASTEXITCODE" }
 
-& $python (Join-Path $PSScriptRoot 'release_manifest.py') --tool-id $ToolId --repository $Repository --version $Version --asset-prefix $AssetPrefix --directory $OutputDir
+& $python (Join-Path $PSScriptRoot 'release_manifest.py') --tool-id $ToolId --repository $Repository --version $Version --asset-prefix $AssetPrefix --directory $OutputDir --release-tag $ReleaseTag
 if ($LASTEXITCODE -ne 0) { throw "release_manifest failed: $LASTEXITCODE" }
 
 if (-not $SkipSign) {

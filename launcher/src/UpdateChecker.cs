@@ -20,6 +20,8 @@ public sealed class ToolConfig
     [JsonPropertyName("processes")] public string[] Processes { get; init; } = [];
     [JsonPropertyName("public_key")] public string PublicKey { get; init; } = "";
     [JsonPropertyName("update_seconds")] public int UpdateSeconds { get; init; } = 1800;
+    [JsonPropertyName("release_tag")] public string? ReleaseTag { get; init; }
+    [JsonPropertyName("launch_on_start")] public bool LaunchOnStart { get; init; } = true;
 }
 
 public sealed class UpdateManifest
@@ -86,9 +88,13 @@ public sealed class UpdateChecker
     {
         if (!StrictRepo.IsMatch(cfg.Repository) || cfg.Repository.Contains(".."))
             throw new InvalidDataException("更新仓库名不合法。");
-        // 直接走 github.com 的 latest/download 302 跳资产 CDN，避免 api.github.com 匿名 60 次/小时限流。
+        // 默认直接走 github.com 的 latest/download 302 跳资产 CDN，避免 api.github.com 匿名 60 次/小时限流。
+        // 同一仓库多桌面变体（如 pmvault 原生版/浏览器版）可通过 release_tag 指定独立固定频道 tag。
         var baseUrl = Environment.GetEnvironmentVariable("STARCODEDEV_UPDATE_BASE_URL")?.TrimEnd('/') ?? "https://github.com";
-        var prefix = $"{baseUrl}/{cfg.Repository}/releases/latest/download/";
+        var channel = string.IsNullOrWhiteSpace(cfg.ReleaseTag) ? "latest" : "tags/" + Uri.EscapeDataString(cfg.ReleaseTag);
+        var prefix = channel == "latest"
+            ? $"{baseUrl}/{cfg.Repository}/releases/latest/download/"
+            : $"{baseUrl}/{cfg.Repository}/releases/download/{Uri.EscapeDataString(cfg.ReleaseTag)}/";
         var manifest = JsonSerializer.Deserialize<UpdateManifest>(await GetAsync(new Uri(prefix + "update.json"), ct: ct))
             ?? throw new InvalidDataException("更新清单为空。");
         var signatureBytes = await GetAsync(new Uri(prefix + "update.json.sig"), 4096, ct);
@@ -100,10 +106,11 @@ public sealed class UpdateChecker
         var payload = Encoding.UTF8.GetBytes(manifest.SigningPayload());
         verifier.BlockUpdate(payload, 0, payload.Length);
         if (!verifier.VerifySignature(signature)) throw new InvalidDataException("更新清单签名无效，已阻止安装。");
+        var expectedTag = string.IsNullOrWhiteSpace(cfg.ReleaseTag) ? "v" + manifest.Version : cfg.ReleaseTag;
         if (manifest.Schema != 1 || manifest.ToolId != cfg.ToolId || manifest.Repository != cfg.Repository ||
             manifest.Asset != $"{cfg.AssetPrefix}-{manifest.Version}-setup.exe" ||
             manifest.Size <= 0 || manifest.Size > 4L * 1024 * 1024 * 1024 ||
-            manifest.Tag != "v" + manifest.Version ||
+            manifest.Tag != expectedTag ||
             !Regex.IsMatch(manifest.Version, @"^\d+\.\d+\.\d+$") ||
             !Regex.IsMatch(cfg.AssetPrefix, @"^[A-Za-z0-9_.-]+$"))
             throw new InvalidDataException("更新清单与当前工具不匹配或字段非法。");
@@ -123,6 +130,7 @@ public sealed class UpdateChecker
     public async Task DownloadAsync(UpdateManifest manifest, string target, CancellationToken ct)
     {
         var baseUrl = Environment.GetEnvironmentVariable("STARCODEDEV_UPDATE_DOWNLOAD_BASE_URL")?.TrimEnd('/') ?? "https://github.com";
+        // 固定频道变体（tag 带斜杠由仓库方预先建好的 release tag）也走标准 releases/download/{tag} 下载路径。
         var url = new Uri($"{baseUrl}/{manifest.Repository}/releases/download/{Uri.EscapeDataString(manifest.Tag)}/{Uri.EscapeDataString(manifest.Asset)}");
         try
         {

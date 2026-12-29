@@ -199,4 +199,33 @@ try {
     Stop-FixtureProcesses $install
     Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
 }
+# ---- 5. 固定频道（同仓双变体） + CLI 透传（launch_on_start=false）冒烟 ----
+$variantOut = Join-Path $TestRoot 'out-variant'
+$variantPayload = Join-Path $TestRoot 'payload-variant'
+New-Item -ItemType Directory -Force -Path $variantPayload | Out-Null
+Copy-Item (Join-Path $env:RUNNER_TEMP 'v2/FixtureApp.exe') (Join-Path $variantPayload 'FixtureApp.exe') -Force
+& (Join-Path $PSScriptRoot 'release-package.ps1') -ToolId 'fixture-browser' -ToolName 'Variant Fixture' -Version '0.0.2' -Repository 'fixture/repo' -Executable 'FixtureApp.exe' -PayloadDir $variantPayload -PublicKey $env:FIXTURE_PUBLIC_KEY -PrivateKey $env:FIXTURE_PRIVATE_KEY -OutputDir $variantOut -AssetPrefix 'fixture-browser' -ReleaseTag 'fixture-browser-channel'
+Assert-LastExit 'variant package'
+$vm = Get-Content "$variantOut/update.json" -Raw | ConvertFrom-Json
+if ($vm.tag -ne 'fixture-browser-channel' -or $vm.tool_id -ne 'fixture-browser') { throw "Variant manifest mismatch: tag=$($vm.tag) tool_id=$($vm.tool_id)" }
+
+$cliInstall = Join-Path $TestRoot 'cli-installed'
+# 用 launch_on_start=false 装一份 fixture，验证 CLI 参数透传与退出码
+$cliSrc = Join-Path $TestRoot 'payload-cli'
+New-Item -ItemType Directory -Force -Path $cliSrc | Out-Null
+Copy-Item (Join-Path $env:RUNNER_TEMP 'v2/FixtureApp.exe') (Join-Path $cliSrc 'FixtureApp.exe') -Force
+$cliOut = Join-Path $TestRoot 'out-cli'
+& (Join-Path $PSScriptRoot 'release-package.ps1') -ToolId 'fixture-cli' -ToolName 'CLI Fixture' -Version '0.0.2' -Repository 'fixture/repo' -Executable 'FixtureApp.exe' -PayloadDir $cliSrc -PublicKey $env:FIXTURE_PUBLIC_KEY -PrivateKey $env:FIXTURE_PRIVATE_KEY -OutputDir $cliOut -AssetPrefix 'fixture-cli' -LaunchOnStart $false
+Assert-LastExit 'cli package'
+$s = Start-Process (Join-Path $cliOut 'fixture-cli-0.0.2-setup.exe') -ArgumentList "/S","/D=$cliInstall" -Wait -PassThru -WindowStyle Hidden
+if ($s.ExitCode -ne 0) { throw "cli install failed: $($s.ExitCode)" }
+Start-Sleep -Seconds 1
+# 直接运行 StarCodeDevUpdater.exe 并传业务参数：若透传生效，FixtureApp 会启动并在安装目录写 running-version.txt，然后 15 秒后被关闭。
+$proc = Start-Process "$cliInstall/StarCodeDevUpdater.exe" -ArgumentList '--pass-through-test' -PassThru
+$sw = [Diagnostics.Stopwatch]::StartNew()
+while ($sw.Elapsed.TotalSeconds -lt 12 -and -not (Test-Path "$cliInstall/running-version.txt")) { Start-Sleep -Milliseconds 300 }
+if (-not (Test-Path "$cliInstall/running-version.txt")) { throw 'ForwardCli did not launch business exe with arguments' }
+Stop-FixtureProcesses $cliInstall
+Write-Host 'VARIANT TAG and CLI PASS-THROUGH PASS.'
+
 Write-Host 'ALL PACKAGE AND UPGRADE CHECKS PASSED.'

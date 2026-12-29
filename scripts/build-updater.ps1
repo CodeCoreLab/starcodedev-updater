@@ -13,7 +13,9 @@ param(
     [string[]]$Processes = @(),
     [int]$UpdateSeconds = 1800,
     [switch]$RequireAdmin,
-    [switch]$NoShortcuts
+    [switch]$NoShortcuts,
+    [string]$ReleaseTag = '',
+    [bool]$LaunchOnStart = $true
 )
 $ErrorActionPreference = 'Stop'
 if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw "Invalid version: $Version" }
@@ -51,6 +53,8 @@ $config = [ordered]@{
     tool_id=$ToolId; tool_name=$ToolName; version=$Version; repository=$Repository
     asset_prefix=$AssetPrefix; executable=$Executable; arguments=$Arguments
     processes=$Processes; public_key=$PublicKey; update_seconds=$UpdateSeconds
+    release_tag=($(if ($ReleaseTag) { $ReleaseTag } else { $null }))
+    launch_on_start=$LaunchOnStart
 }
 $config | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $payload 'update-config.json') -Encoding utf8
 
