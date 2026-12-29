@@ -27,7 +27,7 @@ New-Item -ItemType Directory -Force -Path $publish,$payload | Out-Null
 
 $launcherExe = $env:STARCODEDEV_LAUNCHER_EXE
 if (-not $launcherExe) {
-    dotnet publish $project -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:PublishReadyToRun=false -o $publish
+    dotnet publish $project -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:PublishReadyToRun=false -p:EnableCompressionInSingleFile=true -o $publish
     if ($LASTEXITCODE -ne 0) { throw 'dotnet publish failed' }
     $launcherExe = Join-Path $publish 'StarCodeDevUpdater.exe'
 }
@@ -74,11 +74,11 @@ if (-not $makensis) {
 if (-not (Test-Path -LiteralPath $makensis)) { throw "makensis.exe not found (checked PATH and NSIS install dirs)" }
 Write-Host "Using NSIS: $makensis"
 
+$setup = [IO.Path]::GetFullPath((Join-Path $OutputDir "$AssetPrefix-$Version-setup.exe"))
 Push-Location $OutputDir
 try {
-    & $makensis "-V4" "-DAPP_ID=$ToolId" "-DAPP_NAME=$ToolName" "-DAPP_VERSION=$Version" "-DPAYLOAD_DIR=$payload" "-DSETUP_NAME=$AssetPrefix-$Version-setup" $installerNsi
+    & $makensis "-V4" "-DAPP_ID=$ToolId" "-DAPP_NAME=$ToolName" "-DAPP_VERSION=$Version" "-DPAYLOAD_DIR=$payload" "-DSETUP_NAME=$AssetPrefix-$Version-setup" "-DOUT_FILE=$setup" $installerNsi
     if ($LASTEXITCODE -ne 0) { throw "makensis failed: $LASTEXITCODE" }
 } finally { Pop-Location }
-$setup = Join-Path $OutputDir "$AssetPrefix-$Version-setup.exe"
 if (-not (Test-Path -LiteralPath $setup)) { throw "Installer missing: $setup" }
 Write-Host ("Built {0} ({1} bytes, sha256={2})" -f $setup, (Get-Item $setup).Length, (Get-FileHash -Algorithm SHA256 $setup).Hash)

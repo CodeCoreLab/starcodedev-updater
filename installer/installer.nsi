@@ -20,7 +20,11 @@ Unicode true
 !endif
 
 Name "${APP_NAME}"
-OutFile "${SETUP_NAME}.exe"
+!ifdef OUT_FILE
+  OutFile "${OUT_FILE}"
+!else
+  OutFile "${SETUP_NAME}.exe"
+!endif
 InstallDir "$LOCALAPPDATA\StarCodeDev\${APP_ID}"
 InstallDirRegKey HKCU "Software\StarCodeDev\${APP_ID}" "InstallDir"
 RequestExecutionLevel user

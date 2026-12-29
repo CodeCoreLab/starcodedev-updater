@@ -22,7 +22,7 @@ jobs:
       - run: python -m pip install cryptography==46.0.3
       - name: Build launcher once
         shell: pwsh
-        run: dotnet publish launcher/StarCodeDevUpdater.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o $env:RUNNER_TEMP/launcher
+        run: dotnet publish launcher/StarCodeDevUpdater.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true -o $env:RUNNER_TEMP/launcher
       - name: Build fixture executables
         shell: pwsh
         run: |
