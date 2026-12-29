@@ -192,7 +192,13 @@ internal static class Program
         try
         {
             var parentPid = Environment.ProcessId;
-            app?.Close();
+            if (app != null) app.Close();
+            else
+            {
+                // launch_on_start=false（如 MCP stdio 工具）：更新器不拉起业务进程，但升级覆盖前必须关掉安装目录内正在运行的业务 exe。
+                using var cleaner = new AppProcess(cfg, installDir);
+                cleaner.Close();
+            }
             var helper = Path.Combine(Path.GetDirectoryName(installer)!, "StarCodeDevUpdater.exe");
             File.Copy(Environment.ProcessPath ?? Application.ExecutablePath, helper, true);
             var psi = new ProcessStartInfo
