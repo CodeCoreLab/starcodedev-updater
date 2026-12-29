@@ -56,9 +56,27 @@ $files = Get-ChildItem -LiteralPath $payload -Recurse -File | ForEach-Object {
 
 $installerNsi = Join-Path $repoRoot 'installer/installer.nsi'
 if (-not (Test-Path -LiteralPath $installerNsi)) { throw "Installer template missing: $installerNsi" }
+
+$makensis = (Get-Command makensis.exe -ErrorAction SilentlyContinue)?.Source
+if (-not $makensis) {
+    $candidates = @(
+        "${env:ProgramFiles(x86)}\NSIS\makensis.exe",
+        "$env:ProgramFiles\NSIS\makensis.exe",
+        "$env:LOCALAPPDATA\Programs\NSIS\makensis.exe"
+    )
+    $makensis = $candidates | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+}
+if (-not $makensis) {
+    choco install nsis -y --no-progress --limit-output
+    if ($LASTEXITCODE -ne 0) { throw 'Failed to install NSIS via choco' }
+    $makensis = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
+}
+if (-not (Test-Path -LiteralPath $makensis)) { throw "makensis.exe not found (checked PATH and NSIS install dirs)" }
+Write-Host "Using NSIS: $makensis"
+
 Push-Location $OutputDir
 try {
-    & makensis.exe "-V4" "-DAPP_ID=$ToolId" "-DAPP_NAME=$ToolName" "-DAPP_VERSION=$Version" "-DPAYLOAD_DIR=$payload" "-DSETUP_NAME=$AssetPrefix-$Version-setup" $installerNsi
+    & $makensis "-V4" "-DAPP_ID=$ToolId" "-DAPP_NAME=$ToolName" "-DAPP_VERSION=$Version" "-DPAYLOAD_DIR=$payload" "-DSETUP_NAME=$AssetPrefix-$Version-setup" $installerNsi
     if ($LASTEXITCODE -ne 0) { throw "makensis failed: $LASTEXITCODE" }
 } finally { Pop-Location }
 $setup = Join-Path $OutputDir "$AssetPrefix-$Version-setup.exe"
