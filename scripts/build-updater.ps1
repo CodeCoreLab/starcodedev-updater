@@ -93,18 +93,23 @@ if (-not (Test-Path -LiteralPath $makensis)) { throw "makensis.exe not found (ch
 Write-Host "Using NSIS: $makensis"
 
 $setup = [IO.Path]::GetFullPath((Join-Path $OutputDir "$AssetPrefix-$Version-setup.exe"))
-$nsisArgs = @(
-    "-V4",
-    "-DAPP_ID=$ToolId",
-    "-DAPP_NAME=$ToolName",
-    "-DAPP_VERSION=$Version",
-    "-DPAYLOAD_DIR=$payload",
-    "-DSETUP_NAME=$AssetPrefix-$Version-setup",
-    "-DOUT_FILE=$setup",
-    "-DAPP_ICON=$Executable"
+# 中文 ToolName / Executable 写入 UTF-8 BOM 的 nsh 配置，由 makensis !include 读取，
+# 避免英文系统 runner 上命令行 -D 参数经 ANSI 代码页丢失中文变成问号。
+$nshLines = @(
+    ('!define APP_ID "' + ($ToolId -replace '"', '') + '"')
+    ('!define APP_NAME "' + ($ToolName -replace '"', '') + '"')
+    ('!define APP_VERSION "' + $Version + '"')
+    ('!define PAYLOAD_DIR "' + ($payload -replace '\\', '/') + '"')
+    ('!define SETUP_NAME "' + $AssetPrefix + '-' + $Version + '-setup"')
+    ('!define OUT_FILE "' + ($setup -replace '\\', '/') + '"')
+    ('!define APP_ICON "' + ($Executable -replace '"', '') + '"')
 )
-if ($RequireAdmin) { $nsisArgs += "-DREQUEST_EXEC_LEVEL=admin" }
-if ($NoShortcuts) { $nsisArgs += "-DNO_SHORTCUTS=1" }
+if ($RequireAdmin) { $nshLines += '!define REQUEST_EXEC_LEVEL admin' }
+if ($NoShortcuts) { $nshLines += '!define NO_SHORTCUTS 1' }
+$nshFile = Join-Path $OutputDir 'package-config.nsh'
+[IO.File]::WriteAllText($nshFile, ($nshLines -join "`r`n") + "`r`n", (New-Object Text.UTF8Encoding $true))
+
+$nsisArgs = @("-V4", "-INPUTCHARSET", "UTF8", "-DCONFIG_NSH=$nshFile")
 Push-Location $OutputDir
 try {
     & $makensis @nsisArgs $installerNsi

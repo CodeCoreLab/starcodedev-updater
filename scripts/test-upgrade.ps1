@@ -204,7 +204,7 @@ $variantOut = Join-Path $TestRoot 'out-variant'
 $variantPayload = Join-Path $TestRoot 'payload-variant'
 New-Item -ItemType Directory -Force -Path $variantPayload | Out-Null
 Copy-Item (Join-Path $env:RUNNER_TEMP 'v2/FixtureApp.exe') (Join-Path $variantPayload 'FixtureApp.exe') -Force
-& (Join-Path $PSScriptRoot 'release-package.ps1') -ToolId 'fixture-browser' -ToolName 'Variant Fixture' -Version '0.0.2' -Repository 'fixture/repo' -Executable 'FixtureApp.exe' -PayloadDir $variantPayload -PublicKey $env:FIXTURE_PUBLIC_KEY -PrivateKey $env:FIXTURE_PRIVATE_KEY -OutputDir $variantOut -AssetPrefix 'fixture-browser' -ReleaseTag 'fixture-browser-channel'
+& (Join-Path $PSScriptRoot 'release-package.ps1') -ToolId 'fixture-browser' -ToolName '中文变体 Fixture' -Version '0.0.2' -Repository 'fixture/repo' -Executable 'FixtureApp.exe' -PayloadDir $variantPayload -PublicKey $env:FIXTURE_PUBLIC_KEY -PrivateKey $env:FIXTURE_PRIVATE_KEY -OutputDir $variantOut -AssetPrefix 'fixture-browser' -ReleaseTag 'fixture-browser-channel'
 Assert-LastExit 'variant package'
 $vm = Get-Content "$variantOut/update.json" -Raw | ConvertFrom-Json
 if ($vm.tag -ne 'fixture-browser-channel' -or $vm.tool_id -ne 'fixture-browser') { throw "Variant manifest mismatch: tag=$($vm.tag) tool_id=$($vm.tool_id)" }

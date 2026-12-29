@@ -3,6 +3,9 @@ Unicode true
 !include "FileFunc.nsh"
 !include "LogicLib.nsh"
 !include "x64.nsh"
+!ifdef CONFIG_NSH
+  !include "${CONFIG_NSH}"
+!endif
 !ifndef APP_ID
   !error "APP_ID required"
 !endif
@@ -22,7 +25,9 @@ Unicode true
   !define APP_ICON "StarCodeDevUpdater.exe"
 !endif
 
-Name "${APP_NAME}"
+; 安装器界面 Name 用 ASCII 安全名（APP_ID），快捷方式名/开始菜单/注册表 DisplayName 仍用 ${APP_NAME}
+Name "${APP_ID}"
+BrandingText "${APP_NAME} ${APP_VERSION}"
 !ifdef OUT_FILE
   OutFile "${OUT_FILE}"
 !else

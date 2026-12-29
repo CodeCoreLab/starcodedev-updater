@@ -94,7 +94,8 @@ internal static class Program
 
     private static string Truncate(string text, int length) => text.Length <= length ? text : text[..length];
 
-    // CLI/MCP 透传：不写日志到 stdout（避免污染 MCP JSON-RPC 流），只用进程参数直通子进程。
+    // CLI/MCP 透传：显式三向管道转发（WinExe 父进程不会把匿名管道句柄自动交给子进程），
+    // 不向 stdout 写任何日志，保证 MCP JSON-RPC 字节流完整，退出码原样返回。
     private static int ForwardCli(string[] args)
     {
         var exe = Path.Combine(installDir, cfg.Executable);
@@ -103,10 +104,50 @@ internal static class Program
             Console.Error.WriteLine("找不到程序：" + exe);
             return 1;
         }
-        var psi = new ProcessStartInfo { FileName = exe, WorkingDirectory = installDir, UseShellExecute = false };
+        var psi = new ProcessStartInfo
+        {
+            FileName = exe,
+            WorkingDirectory = installDir,
+            UseShellExecute = false,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true
+        };
         foreach (var a in args) psi.ArgumentList.Add(a);
         using var p = Process.Start(psi) ?? throw new InvalidOperationException("程序未能启动。");
+        var tIn = Task.Run(async () =>
+        {
+            try
+            {
+                using var stdin = p.StandardInput;
+                stdin.AutoFlush = true;
+                using var src = Console.OpenStandardInput();
+                await src.CopyToAsync(stdin.BaseStream);
+            }
+            catch { }
+        });
+        var tOut = Task.Run(async () =>
+        {
+            try
+            {
+                using var stdout = Console.OpenStandardOutput();
+                await p.StandardOutput.BaseStream.CopyToAsync(stdout);
+                await stdout.FlushAsync();
+            }
+            catch { }
+        });
+        var tErr = Task.Run(async () =>
+        {
+            try
+            {
+                using var stderr = Console.OpenStandardError();
+                await p.StandardError.BaseStream.CopyToAsync(stderr);
+                await stderr.FlushAsync();
+            }
+            catch { }
+        });
         p.WaitForExit();
+        try { Task.WaitAll(new[] { tOut, tErr }, TimeSpan.FromSeconds(5)); } catch { }
         return p.ExitCode;
     }
 
