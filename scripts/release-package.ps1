@@ -18,13 +18,14 @@ param(
     [switch]$NoShortcuts,
     [string]$ReleaseTag = '',
     [bool]$LaunchOnStart = $true,
-    [string]$AliasExecutable = ''
+    [string]$AliasExecutable = '',
+    [string[]]$Mirrors = @('https://ghproxy.net','https://gh-proxy.com')
 )
 $ErrorActionPreference = 'Stop'
 if (-not $SkipSign -and [string]::IsNullOrWhiteSpace($PrivateKey)) { throw 'PrivateKey (or STARCODEDEV_SIGNING_PRIVATE_KEY) is required unless -SkipSign' }
 $python = if ($env:PYTHON) { $env:PYTHON } else { 'python' }
 
-& (Join-Path $PSScriptRoot 'build-updater.ps1') -ToolId $ToolId -ToolName $ToolName -Version $Version -Repository $Repository -Executable $Executable -PayloadDir $PayloadDir -PublicKey $PublicKey -OutputDir $OutputDir -AssetPrefix $AssetPrefix -Arguments $Arguments -Processes $Processes -UpdateSeconds $UpdateSeconds -RequireAdmin:$RequireAdmin -NoShortcuts:$NoShortcuts -ReleaseTag $ReleaseTag -LaunchOnStart $LaunchOnStart -AliasExecutable $AliasExecutable
+& (Join-Path $PSScriptRoot 'build-updater.ps1') -ToolId $ToolId -ToolName $ToolName -Version $Version -Repository $Repository -Executable $Executable -PayloadDir $PayloadDir -PublicKey $PublicKey -OutputDir $OutputDir -AssetPrefix $AssetPrefix -Arguments $Arguments -Processes $Processes -UpdateSeconds $UpdateSeconds -RequireAdmin:$RequireAdmin -NoShortcuts:$NoShortcuts -ReleaseTag $ReleaseTag -LaunchOnStart $LaunchOnStart -AliasExecutable $AliasExecutable -Mirrors $Mirrors
 if ($LASTEXITCODE -ne 0) { throw "build-updater failed: $LASTEXITCODE" }
 
 & $python (Join-Path $PSScriptRoot 'release_manifest.py') --tool-id $ToolId --repository $Repository --version $Version --asset-prefix $AssetPrefix --directory $OutputDir --release-tag $ReleaseTag

@@ -97,6 +97,8 @@ foreach ($v in @('0.0.1', '0.0.2')) {
     $outDir = Join-Path $TestRoot ("out-" + $v)
     & (Join-Path $PSScriptRoot 'release-package.ps1') -ToolId 'fixture' -ToolName 'Update Fixture' -Version $v -Repository 'fixture/repo' -Executable 'FixtureApp.exe' -PayloadDir $srcDir -PublicKey $env:FIXTURE_PUBLIC_KEY -PrivateKey $env:FIXTURE_PRIVATE_KEY -OutputDir $outDir -AssetPrefix 'fixture'
     Assert-LastExit "package $v"
+    $cfgCheck = Get-Content (Join-Path $outDir 'payload/update-config.json') -Raw | ConvertFrom-Json
+    if (@($cfgCheck.mirrors).Count -lt 2) { throw "update-config.json missing preset mirrors for $v" }
 }
 
 # ---- 2. 负向场景 A：签名错误（用另一把私钥签同样内容）必须拒绝安装且不误关业务进程 ----

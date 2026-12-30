@@ -5,6 +5,9 @@ using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using Org.BouncyCastle.Crypto.Parameters;
 using Org.BouncyCastle.Crypto.Signers;
+using System.Runtime.CompilerServices;
+
+[assembly: InternalsVisibleTo("RouteTests")]
 
 namespace StarCodeDev;
 
@@ -22,6 +25,8 @@ public sealed class ToolConfig
     [JsonPropertyName("update_seconds")] public int UpdateSeconds { get; init; } = 1800;
     [JsonPropertyName("release_tag")] public string? ReleaseTag { get; init; }
     [JsonPropertyName("launch_on_start")] public bool LaunchOnStart { get; init; } = true;
+    // 包内预置的 GitHub 加速镜像前缀；缺省时由 UpdateChecker 的内置列表兜底。
+    [JsonPropertyName("mirrors")] public string[]? Mirrors { get; init; }
 }
 
 public sealed class UpdateManifest
@@ -39,6 +44,14 @@ public sealed class UpdateManifest
 
 public sealed class UpdateChecker
 {
+    private const string GitHubBase = "https://github.com";
+    private const int MaxMirrorRetries = 1;
+    // 预置加速镜像通道（按预设顺序依次尝试）；可通过 STARCODEDEV_UPDATE_MIRRORS 覆盖（逗号/分号分隔，空串禁用）。
+    private static readonly string[] BuiltInMirrors =
+    {
+        "https://ghproxy.net",
+        "https://gh-proxy.com"
+    };
     private static readonly Regex StrictVersion = new(@"^\d+\.\d+\.\d+$", RegexOptions.Compiled);
     private static readonly Regex StrictRepo = new(@"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", RegexOptions.Compiled);
     private readonly HttpClient http;
@@ -89,60 +102,143 @@ public sealed class UpdateChecker
         throw new IOException("更新下载重定向次数过多。");
     }
 
+    // 构造加速镜像路由候选：镜像前缀 + 原始直连地址；仅在默认 GitHub 直连或显式设置镜像环境变量时启用。
+    internal static List<string> BuildMirrorBases(string directBase, ToolConfig cfg)
+    {
+        var configured = Environment.GetEnvironmentVariable("STARCODEDEV_UPDATE_MIRRORS");
+        string[] mirrors;
+        if (configured != null)
+        {
+            mirrors = configured.Split(new[] { ',', ';' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        }
+        else
+        {
+            if (!string.Equals(directBase, GitHubBase, StringComparison.OrdinalIgnoreCase))
+                return [];
+            mirrors = cfg.Mirrors is { Length: > 0 } ? cfg.Mirrors : BuiltInMirrors;
+        }
+
+        var result = new List<string>();
+        foreach (var raw in mirrors)
+        {
+            var prefix = raw?.Trim().TrimEnd('/');
+            if (string.IsNullOrEmpty(prefix)) continue;
+            var candidate = prefix + "/" + directBase;
+            if (string.Equals(candidate, directBase + "/", StringComparison.OrdinalIgnoreCase)) continue;
+            if (!Uri.TryCreate(candidate, UriKind.Absolute, out var uri))
+            {
+                Log.Write($"忽略非法加速镜像地址：{raw}");
+                continue;
+            }
+            var allowed = uri.Scheme == Uri.UriSchemeHttps || (uri.Scheme == Uri.UriSchemeHttp && uri.IsLoopback);
+            if (!allowed)
+            {
+                Log.Write($"忽略非 HTTPS 加速镜像地址：{raw}");
+                continue;
+            }
+            if (!result.Contains(candidate, StringComparer.OrdinalIgnoreCase)) result.Add(candidate);
+        }
+        return result;
+    }
+
+    // 更新路由：加速镜像按预设顺序依次尝试；整条镜像链路最多重试 1 次；仍失败回退直连兜底。
+    private async Task<T> ExecuteWithMirrorRouteAsync<T>(
+        string directBase,
+        ToolConfig cfg,
+        Func<string, CancellationToken, Task<T>> request,
+        CancellationToken ct)
+    {
+        var mirrorBases = BuildMirrorBases(directBase, cfg);
+        if (mirrorBases.Count == 0)
+            return await request(directBase, ct).ConfigureAwait(false);
+        for (var round = 0; round <= MaxMirrorRetries; round++)
+        {
+            foreach (var mirrorBase in mirrorBases)
+            {
+                ct.ThrowIfCancellationRequested();
+                try
+                {
+                    return await request(mirrorBase, ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception e)
+                {
+                    Log.Write($"加速镜像请求失败（{mirrorBase}，第 {round + 1} 轮）：{e.Message}，切换下一个候选。");
+                }
+            }
+        }
+        try
+        {
+            return await request(directBase, ct).ConfigureAwait(false);
+        }
+        catch (Exception e)
+        {
+            Log.Write($"加速镜像链路不可用，回退直连仍失败：{e.Message}");
+            throw;
+        }
+    }
+
     public async Task<UpdateManifest?> LatestAsync(ToolConfig cfg, CancellationToken ct)
     {
         if (!StrictRepo.IsMatch(cfg.Repository) || cfg.Repository.Contains(".."))
             throw new InvalidDataException("更新仓库名不合法。");
         // 默认直接走 github.com 的 latest/download 302 跳资产 CDN，避免 api.github.com 匿名 60 次/小时限流。
         // 同一仓库多桌面变体（如 pmvault 原生版/浏览器版）可通过 release_tag 指定独立固定频道 tag。
-        var baseUrl = Environment.GetEnvironmentVariable("STARCODEDEV_UPDATE_BASE_URL")?.TrimEnd('/') ?? "https://github.com";
+        var baseUrl = Environment.GetEnvironmentVariable("STARCODEDEV_UPDATE_BASE_URL")?.TrimEnd('/') ?? GitHubBase;
         var channel = string.IsNullOrWhiteSpace(cfg.ReleaseTag) ? "latest" : "tags/" + Uri.EscapeDataString(cfg.ReleaseTag);
-        var prefix = channel == "latest"
-            ? $"{baseUrl}/{cfg.Repository}/releases/latest/download/"
-            : $"{baseUrl}/{cfg.Repository}/releases/download/{Uri.EscapeDataString(cfg.ReleaseTag)}/";
-        var manifest = JsonSerializer.Deserialize<UpdateManifest>(await GetAsync(new Uri(prefix + "update.json"), ct: ct))
-            ?? throw new InvalidDataException("更新清单为空。");
-        var signatureBytes = await GetAsync(new Uri(prefix + "update.json.sig"), 4096, ct);
-        var signature = Convert.FromBase64String(Encoding.UTF8.GetString(signatureBytes).Trim());
-        var publicKey = Convert.FromBase64String(cfg.PublicKey);
-        if (publicKey.Length != 32 || signature.Length != 64) throw new InvalidDataException("更新公钥或签名长度错误。");
-        var verifier = new Ed25519Signer();
-        verifier.Init(false, new Ed25519PublicKeyParameters(publicKey));
-        var payload = Encoding.UTF8.GetBytes(manifest.SigningPayload());
-        verifier.BlockUpdate(payload, 0, payload.Length);
-        if (!verifier.VerifySignature(signature)) throw new InvalidDataException("更新清单签名无效，已阻止安装。");
-        var expectedTag = string.IsNullOrWhiteSpace(cfg.ReleaseTag) ? "v" + manifest.Version : cfg.ReleaseTag;
-        if (manifest.Schema != 1 || manifest.ToolId != cfg.ToolId || manifest.Repository != cfg.Repository ||
-            manifest.Asset != $"{cfg.AssetPrefix}-{manifest.Version}-setup.exe" ||
-            manifest.Size <= 0 || manifest.Size > 4L * 1024 * 1024 * 1024 ||
-            manifest.Tag != expectedTag ||
-            !Regex.IsMatch(manifest.Version, @"^\d+\.\d+\.\d+$") ||
-            !Regex.IsMatch(cfg.AssetPrefix, @"^[A-Za-z0-9_.-]+$"))
-            throw new InvalidDataException("更新清单与当前工具不匹配或字段非法。");
-        if (!StrictVersion.IsMatch(manifest.Version) || !StrictVersion.IsMatch(cfg.Version) ||
-            !Version.TryParse(manifest.Version, out var latest) || !Version.TryParse(cfg.Version, out var current))
-            throw new InvalidDataException("更新版本号必须是严格的 x.y.z。");
-        if (latest <= current)
+        return await ExecuteWithMirrorRouteAsync(baseUrl, cfg, async (routeBase, token) =>
         {
-            Log.Write($"远端版本 {manifest.Version} 不大于当前版本 {cfg.Version}，跳过。");
-            return null;
-        }
-        if (manifest.Sha256.Length != 64 || !manifest.Sha256.All(Uri.IsHexDigit))
-            throw new InvalidDataException("更新包 SHA-256 格式错误。");
-        return manifest;
+            var prefix = channel == "latest"
+                ? $"{routeBase}/{cfg.Repository}/releases/latest/download/"
+                : $"{routeBase}/{cfg.Repository}/releases/download/{Uri.EscapeDataString(cfg.ReleaseTag!)}/";
+            var manifest = JsonSerializer.Deserialize<UpdateManifest>(await GetAsync(new Uri(prefix + "update.json"), ct: token))
+                ?? throw new InvalidDataException("更新清单为空。");
+            var signatureBytes = await GetAsync(new Uri(prefix + "update.json.sig"), 4096, token);
+            var signature = Convert.FromBase64String(Encoding.UTF8.GetString(signatureBytes).Trim());
+            var publicKey = Convert.FromBase64String(cfg.PublicKey);
+            if (publicKey.Length != 32 || signature.Length != 64) throw new InvalidDataException("更新公钥或签名长度错误。");
+            var verifier = new Ed25519Signer();
+            verifier.Init(false, new Ed25519PublicKeyParameters(publicKey));
+            var payload = Encoding.UTF8.GetBytes(manifest.SigningPayload());
+            verifier.BlockUpdate(payload, 0, payload.Length);
+            if (!verifier.VerifySignature(signature)) throw new InvalidDataException("更新清单签名无效，已阻止安装。");
+            var expectedTag = string.IsNullOrWhiteSpace(cfg.ReleaseTag) ? "v" + manifest.Version : cfg.ReleaseTag;
+            if (manifest.Schema != 1 || manifest.ToolId != cfg.ToolId || manifest.Repository != cfg.Repository ||
+                manifest.Asset != $"{cfg.AssetPrefix}-{manifest.Version}-setup.exe" ||
+                manifest.Size <= 0 || manifest.Size > 4L * 1024 * 1024 * 1024 ||
+                manifest.Tag != expectedTag ||
+                !Regex.IsMatch(manifest.Version, @"^\d+\.\d+\.\d+$") ||
+                !Regex.IsMatch(cfg.AssetPrefix, @"^[A-Za-z0-9_.-]+$"))
+                throw new InvalidDataException("更新清单与当前工具不匹配或字段非法。");
+            if (!StrictVersion.IsMatch(manifest.Version) || !StrictVersion.IsMatch(cfg.Version) ||
+                !Version.TryParse(manifest.Version, out var latest) || !Version.TryParse(cfg.Version, out var current))
+                throw new InvalidDataException("更新版本号必须是严格的 x.y.z。");
+            if (latest <= current)
+            {
+                Log.Write($"远端版本 {manifest.Version} 不大于当前版本 {cfg.Version}，跳过。");
+                return null;
+            }
+            if (manifest.Sha256.Length != 64 || !manifest.Sha256.All(Uri.IsHexDigit))
+                throw new InvalidDataException("更新包 SHA-256 格式错误。");
+            return manifest;
+        }, ct).ConfigureAwait(false);
     }
 
-    public async Task DownloadAsync(UpdateManifest manifest, string target, CancellationToken ct)
+    private async Task DownloadFromBaseAsync(ToolConfig cfg, UpdateManifest manifest, string target, string routeBase, CancellationToken ct)
     {
-        var baseUrl = Environment.GetEnvironmentVariable("STARCODEDEV_UPDATE_DOWNLOAD_BASE_URL")?.TrimEnd('/') ?? "https://github.com";
         // 固定频道变体（tag 带斜杠由仓库方预先建好的 release tag）也走标准 releases/download/{tag} 下载路径。
-        var url = new Uri($"{baseUrl}/{manifest.Repository}/releases/download/{Uri.EscapeDataString(manifest.Tag)}/{Uri.EscapeDataString(manifest.Asset)}");
+        var url = new Uri($"{routeBase}/{manifest.Repository}/releases/download/{Uri.EscapeDataString(manifest.Tag)}/{Uri.EscapeDataString(manifest.Asset)}");
         try
         {
             for (var redirects = 0; redirects < 6; redirects++)
             {
                 ValidateUrl(url);
-                using var response = await http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct);
+                using var headerCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                headerCts.CancelAfter(TimeSpan.FromSeconds(30));
+                using var response = await http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, headerCts.Token);
                 if ((int)response.StatusCode is >= 300 and < 400)
                 {
                     var location = response.Headers.Location ?? throw new IOException("下载重定向缺少目标。");
@@ -169,6 +265,22 @@ public sealed class UpdateChecker
                 return;
             }
             throw new IOException("更新下载重定向次数过多。");
+        }
+        catch
+        {
+            if (File.Exists(target)) File.Delete(target);
+            throw;
+        }
+    }
+
+    public async Task DownloadAsync(ToolConfig cfg, UpdateManifest manifest, string target, CancellationToken ct)
+    {
+        var baseUrl = Environment.GetEnvironmentVariable("STARCODEDEV_UPDATE_DOWNLOAD_BASE_URL")?.TrimEnd('/') ?? GitHubBase;
+        try
+        {
+            await ExecuteWithMirrorRouteAsync(baseUrl, cfg,
+                (routeBase, token) => DownloadFromBaseAsync(cfg, manifest, target, routeBase, token), ct)
+                .ConfigureAwait(false);
         }
         catch
         {

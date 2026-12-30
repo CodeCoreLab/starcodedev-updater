@@ -16,7 +16,8 @@ param(
     [switch]$NoShortcuts,
     [string]$ReleaseTag = '',
     [bool]$LaunchOnStart = $true,
-    [string]$AliasExecutable = ''
+    [string]$AliasExecutable = '',
+    [string[]]$Mirrors = @('https://ghproxy.net','https://gh-proxy.com')
 )
 $ErrorActionPreference = 'Stop'
 if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw "Invalid version: $Version" }
@@ -62,6 +63,7 @@ $config = [ordered]@{
     processes=$Processes; public_key=$PublicKey; update_seconds=$UpdateSeconds
     release_tag=($(if ($ReleaseTag) { $ReleaseTag } else { $null }))
     launch_on_start=$LaunchOnStart
+    mirrors=@($Mirrors)
 }
 $config | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $payload 'update-config.json') -Encoding utf8
 

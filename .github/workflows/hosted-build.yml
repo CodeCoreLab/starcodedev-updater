@@ -20,6 +20,8 @@ jobs:
         with:
           python-version: '3.12'
       - run: python -m pip install cryptography==46.0.3
+      - name: Run updater mirror routing tests
+        run: dotnet run --project tests/RouteTests/RouteTests.csproj -c Release
       - name: Build launcher once
         shell: pwsh
         run: dotnet publish launcher/StarCodeDevUpdater.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true -o $env:RUNNER_TEMP/launcher

@@ -169,7 +169,7 @@ internal static class Program
             var dir = Path.Combine(Path.GetTempPath(), "StarCodeDev", cfg.ToolId, Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(dir);
             var dest = Path.Combine(dir, manifest.Asset);
-            await client.DownloadAsync(manifest, dest, cts.Token);
+            await client.DownloadAsync(cfg, manifest, dest, cts.Token);
             Log.Write($"已下载并通过签名与哈希验证 v{manifest.Version}，提示后自动安装。");
             Notify.Toast(cfg.ToolName, $"{cfg.ToolName} 将更新到 v{manifest.Version}", "更新包已下载并验证。即将关闭工具、安装并自动重新启动，无需确认。");
             try { tray?.ShowBalloonTip(5000, "更新已就绪", $"v{manifest.Version} 即将自动安装并重启。", ToolTipIcon.Info); } catch { }
