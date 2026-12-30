@@ -181,6 +181,19 @@ public sealed class UpdateChecker
         }
     }
 
+    private async Task ExecuteWithMirrorRouteAsync(
+        string directBase,
+        ToolConfig cfg,
+        Func<string, CancellationToken, Task> request,
+        CancellationToken ct)
+    {
+        await ExecuteWithMirrorRouteAsync<bool>(directBase, cfg, async (routeBase, token) =>
+        {
+            await request(routeBase, token).ConfigureAwait(false);
+            return true;
+        }, ct).ConfigureAwait(false);
+    }
+
     public async Task<UpdateManifest?> LatestAsync(ToolConfig cfg, CancellationToken ct)
     {
         if (!StrictRepo.IsMatch(cfg.Repository) || cfg.Repository.Contains(".."))
