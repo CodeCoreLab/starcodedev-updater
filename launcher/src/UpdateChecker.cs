@@ -249,9 +249,8 @@ public sealed class UpdateChecker
             for (var redirects = 0; redirects < 6; redirects++)
             {
                 ValidateUrl(url);
-                using var headerCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                headerCts.CancelAfter(TimeSpan.FromSeconds(30));
-                using var response = await http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, headerCts.Token);
+                // 下载不做 30 秒限制：慢速大安装包可能仅首字节就超过 30 秒，由调用方 30 分钟总超时兜底。
+                using var response = await http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct);
                 if ((int)response.StatusCode is >= 300 and < 400)
                 {
                     var location = response.Headers.Location ?? throw new IOException("下载重定向缺少目标。");
